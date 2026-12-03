@@ -117,31 +117,33 @@ async function login(req, res) {
   }
 }
 
-// Tìm kiếm người dùng (để tạo chat / thêm vào nhóm) - Không phân biệt hoa thường trên PostgreSQL
+// Tìm kiếm hoặc lấy danh sách người dùng nội bộ (để tạo chat / tích chọn nhanh khi tạo nhóm)
+// Khi không truyền query (hoặc query rỗng): trả về sẵn danh sách toàn bộ tài khoản nội bộ (ưu tiên đang online + xếp A-Z)
 async function searchUsers(req, res) {
   try {
     const { query } = req.query;
     const currentUserId = req.userId;
+    const cleanQuery = query ? String(query).trim() : '';
 
-    if (!query || !String(query).trim()) {
-      return res.json([]);
-    }
-
-    const cleanQuery = String(query).trim();
+    const whereClause = cleanQuery
+      ? {
+          AND: [
+            {
+              OR: [
+                { username: { contains: cleanQuery, mode: 'insensitive' } },
+                { displayName: { contains: cleanQuery, mode: 'insensitive' } },
+                { phone: { contains: cleanQuery, mode: 'insensitive' } }
+              ]
+            },
+            { id: { notIn: [currentUserId, ...SYSTEM_USER_IDS] } }
+          ]
+        }
+      : {
+          id: { notIn: [currentUserId, ...SYSTEM_USER_IDS] }
+        };
 
     const users = await prisma.user.findMany({
-      where: {
-        AND: [
-          {
-            OR: [
-              { username: { contains: cleanQuery, mode: 'insensitive' } },
-              { displayName: { contains: cleanQuery, mode: 'insensitive' } },
-              { phone: { contains: cleanQuery, mode: 'insensitive' } }
-            ]
-          },
-          { id: { notIn: [currentUserId, ...SYSTEM_USER_IDS] } }
-        ]
-      },
+      where: whereClause,
       select: {
         id: true,
         username: true,
@@ -150,7 +152,8 @@ async function searchUsers(req, res) {
         phone: true,
         status: true
       },
-      take: 15
+      orderBy: [{ status: 'desc' }, { displayName: 'asc' }],
+      take: cleanQuery ? 100 : 200
     });
 
     res.json(users);

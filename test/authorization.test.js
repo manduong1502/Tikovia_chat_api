@@ -191,3 +191,21 @@ test('Đổi mật khẩu: sai mật khẩu cũ thì không thay đổi gì', as
   assert.equal(res.statusCode, 400);
   assert.equal(h.findCalls('user', 'update').length, 0);
 });
+
+test('Tạo nhóm nhanh: searchUsers không truyền query vẫn trả sẵn danh sách acc nội bộ (trừ bản thân & bot hệ thống)', async () => {
+  let capturedArgs = null;
+  h.setMock('user.findMany', async (args) => {
+    capturedArgs = args;
+    return [
+      { id: 'U2', username: 'chichu', displayName: 'Chị Chủ', status: 'online' },
+      { id: 'U3', username: 'nhanvien1', displayName: 'Nhân Viên 1', status: 'offline' }
+    ];
+  });
+  const { req, res, done } = h.mockHttp({ userId: 'U1', query: {} });
+  await auth.searchUsers(req, res);
+  await done;
+  assert.equal(res.statusCode, 200);
+  assert.equal(res.body.length, 2);
+  assert.ok(capturedArgs.where.id.notIn.includes('U1'));
+  assert.ok(capturedArgs.where.id.notIn.includes('00000000-0000-0000-0000-000000000000'));
+});
