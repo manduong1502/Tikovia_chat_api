@@ -18,7 +18,7 @@ const integrationRoutes = require('./routes/integration');
 const { sendNotificationHelper } = require('./controllers/pushController');
 const { authLimiter, messageLimiter, logLimiter } = require('./middlewares/rateLimiter');
 const errorHandler = require('./middlewares/errorHandler');
-const { BASE_UPLOAD_DIR } = require('./utils/storage');
+const { BASE_UPLOAD_DIR, buildContentDispositionHeader } = require('./utils/storage');
 const { verifyUserToken } = require('./utils/session');
 const logger = require('./utils/logger');
 
@@ -59,7 +59,8 @@ const corsOptions = {
   },
   credentials: true,
   methods: ['GET', 'POST', 'PUT', 'DELETE', 'OPTIONS', 'PATCH'],
-  allowedHeaders: ['Content-Type', 'Authorization', 'x-system-key', 'Cache-Control', 'Pragma']
+  allowedHeaders: ['Content-Type', 'Authorization', 'x-system-key', 'Cache-Control', 'Pragma'],
+  exposedHeaders: ['Content-Disposition', 'Content-Length', 'Accept-Ranges']
 };
 
 app.use(cors(corsOptions));
@@ -83,6 +84,7 @@ app.use(
     if (decodedPath.includes('..') || decodedPath.includes('\0') || /(?:^|[\\/])\./.test(decodedPath)) {
       return res.status(403).json({ error: 'Truy cập bị từ chối' });
     }
+    res.locals.requestedDownloadName = typeof req.query?.name === 'string' ? req.query.name : '';
     next();
   },
   express.static(BASE_UPLOAD_DIR, {
@@ -99,8 +101,10 @@ app.use(
         "default-src 'none'; img-src 'self' data:; media-src 'self'; style-src 'unsafe-inline'; sandbox"
       );
       const normalized = filePath.replace(/\\/g, '/');
-      if (normalized.includes('/uploads/files/')) {
-        res.setHeader('Content-Disposition', `attachment; filename="${path.basename(filePath)}"`);
+      const relToUploadRoot = path.relative(BASE_UPLOAD_DIR, filePath).replace(/\\/g, '/');
+      const requestedName = res.locals?.requestedDownloadName || res.req?.query?.name || '';
+      if (relToUploadRoot.startsWith('files/') || normalized.includes('/uploads/files/') || requestedName) {
+        res.setHeader('Content-Disposition', buildContentDispositionHeader(filePath, requestedName));
       }
     }
   })

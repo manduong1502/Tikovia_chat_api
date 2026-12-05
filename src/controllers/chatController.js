@@ -762,7 +762,12 @@ const getMediaGallery = asyncHandler(async (req, res) => {
       } catch (e) {}
 
       const rawFileName = meta.fileName || msg.content.substring(msg.content.lastIndexOf('/') + 1);
-      const cleanFileName = meta.fileName ? meta.fileName : rawFileName.replace(/^\d+-[a-f0-9]+-?/i, '');
+      const strippedFallback = rawFileName.replace(/^\d+-[a-f0-9]+-/i, '');
+      const cleanFileName = meta.fileName
+        ? meta.fileName
+        : strippedFallback && !strippedFallback.startsWith('.')
+          ? strippedFallback
+          : rawFileName;
 
       files.push({
         id: msg.id,

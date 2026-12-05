@@ -217,10 +217,75 @@ async function deleteLocalFile(fileUrl, allowedSubdir = null) {
   return false;
 }
 
+/**
+ * Tạo header Content-Disposition chuẩn RFC 6266 / RFC 5987 (UTF-8 + ASCII fallback)
+ * giúp giữ nguyên tên tệp gốc (kể cả tiếng Việt có dấu, ngoặc đơn, khoảng trắng) khi tải xuống Cross-Origin,
+ * đồng thời khóa cứng phần mở rộng khớp với tệp thực tế trên đĩa để chống giả mạo định dạng.
+ */
+function buildContentDispositionHeader(diskFilePath, requestedName = '') {
+  const diskBase = path.basename(String(diskFilePath || 'file'));
+  const diskExt = path.extname(diskBase);
+
+  let finalName = diskBase;
+
+  if (typeof requestedName === 'string' && requestedName.trim()) {
+    const firstLine = requestedName.split(/[\r\n\0]/)[0] || '';
+    const baseSegment = firstLine.split(/[\\/]/).pop() || '';
+    let cleaned = baseSegment
+      .replace(/[\x00-\x1f\x7f<>:"/\\|?*]+/g, ' ')
+      .replace(/\.{2,}/g, '.')
+      .replace(/\s+/g, ' ')
+      .trim()
+      .replace(/^\.+/, '')
+      .replace(/[. ]+$/, '');
+
+    if (cleaned) {
+      let stem = cleaned;
+      let chosenExt = diskExt;
+
+      if (diskExt) {
+        if (cleaned.toLowerCase().endsWith(diskExt.toLowerCase())) {
+          stem = cleaned.slice(0, cleaned.length - diskExt.length).trim();
+          chosenExt = cleaned.slice(cleaned.length - diskExt.length);
+        } else {
+          const reqExt = path.extname(cleaned);
+          if (reqExt && (BLOCKED_EXTENSIONS.has(reqExt.toLowerCase()) || /^\.[a-zA-Z0-9]{1,8}$/.test(reqExt))) {
+            stem = cleaned.slice(0, cleaned.length - reqExt.length).trim();
+          }
+          chosenExt = diskExt;
+        }
+      }
+
+      stem = stem.replace(/[. ]+$/, '').slice(0, 180).trim();
+      if (stem) {
+        finalName = `${stem}${chosenExt}`;
+      }
+    }
+  }
+
+  const asciiFallback =
+    finalName
+      .replace(/đ/g, 'd')
+      .replace(/Đ/g, 'D')
+      .normalize('NFD')
+      .replace(/[\u0300-\u036f]/g, '')
+      .replace(/[^\x20-\x7e]/g, '_')
+      .replace(/["\\;]/g, '_')
+      .trim() || diskBase;
+
+  const encodedUtf8 = encodeURIComponent(finalName).replace(
+    /['()*]/g,
+    (ch) => `%${ch.charCodeAt(0).toString(16).toUpperCase()}`
+  );
+
+  return `attachment; filename="${asciiFallback}"; filename*=UTF-8''${encodedUtf8}`;
+}
+
 module.exports = {
   BASE_UPLOAD_DIR,
   uploadMiddleware,
   decodeOriginalFilename,
+  buildContentDispositionHeader,
   isValidAvatarUrl,
   deleteLocalFile
 };

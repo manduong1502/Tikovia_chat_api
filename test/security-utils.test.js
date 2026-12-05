@@ -5,7 +5,12 @@ const path = require('path');
 const fs = require('fs');
 const jwt = require('jsonwebtoken');
 
-const { isValidAvatarUrl, deleteLocalFile, BASE_UPLOAD_DIR } = h.requireSrc('utils/storage');
+const {
+  isValidAvatarUrl,
+  deleteLocalFile,
+  buildContentDispositionHeader,
+  BASE_UPLOAD_DIR
+} = h.requireSrc('utils/storage');
 const { isValidWebPushEndpoint } = h.requireSrc('controllers/pushController');
 const { signUserToken, verifyUserToken } = h.requireSrc('utils/session');
 
@@ -88,4 +93,90 @@ test('Middleware xác thực: trả mã SESSION_REVOKED cho máy đã bị đăn
   assert.equal(nextCalled, false);
   assert.equal(res.statusCode, 401);
   assert.equal(res.body.code, 'SESSION_REVOKED');
+});
+
+test('Tải tệp đính kèm: giữ nguyên tên gốc tiếng Việt + khóa cứng đuôi tệp trên đĩa chống giả mạo', () => {
+  const diskXlsx = '/app/uploads/files/2026-12/1796351567253-f11502b53f7d.xlsx';
+
+  // 1. Tên file kế toán chuẩn như ảnh chụp thực tế
+  const excelHeader = buildContentDispositionHeader(diskXlsx, '2025-CT_CONG_NO.xlsx');
+  assert.equal(
+    excelHeader,
+    `attachment; filename="2025-CT_CONG_NO.xlsx"; filename*=UTF-8''2025-CT_CONG_NO.xlsx`
+  );
+
+  // 2. Tên file tiếng Việt có dấu + dấu ngoặc đơn (chuẩn RFC 5987)
+  const vnHeader = buildContentDispositionHeader(diskXlsx, '2025-Báo cáo công nợ Đợt 1 (Chốt).xlsx');
+  assert.ok(vnHeader.includes('filename="2025-Bao cao cong no Dot 1 (Chot).xlsx"'));
+  assert.ok(
+    vnHeader.includes(
+      "filename*=UTF-8''2025-B%C3%A1o%20c%C3%A1o%20c%C3%B4ng%20n%E1%BB%A3%20%C4%90%E1%BB%A3t%201%20%28Ch%E1%BB%91t%29.xlsx"
+    )
+  );
+
+  // 3. Chống giả mạo phần mở rộng (?name=virus.exe trên tệp .xlsx thật -> bắt buộc lưu thành virus.xlsx)
+  const spoofHeader = buildContentDispositionHeader(diskXlsx, 'virus.exe');
+  assert.equal(spoofHeader, `attachment; filename="virus.xlsx"; filename*=UTF-8''virus.xlsx`);
+
+  // 4. Chống CRLF Header Injection và Path Traversal trong tham số ?name=
+  const crlfHeader = buildContentDispositionHeader(diskXlsx, '../../2025-TON_KHO.xlsx\r\nX-Injected: 1');
+  assert.ok(!crlfHeader.includes('\r') && !crlfHeader.includes('\n'));
+  assert.ok(!crlfHeader.includes('..'));
+  assert.ok(crlfHeader.endsWith('.xlsx'));
+
+  // 5. Không truyền ?name= thì giữ nguyên tên tệp vật lý trên đĩa
+  const fallbackHeader = buildContentDispositionHeader(diskXlsx, '');
+  assert.equal(
+    fallbackHeader,
+    `attachment; filename="1796351567253-f11502b53f7d.xlsx"; filename*=UTF-8''1796351567253-f11502b53f7d.xlsx`
+  );
+});
+
+test('HTTP /api/uploads/files: trả đúng Content-Disposition theo ?name= qua Express static', async () => {
+  const express = require('express');
+  const http = require('http');
+
+  const dir = path.join(BASE_UPLOAD_DIR, 'files', '2026-12');
+  fs.mkdirSync(dir, { recursive: true });
+  const sampleFile = path.join(dir, '1796351567253-f11502b53f7d.xlsx');
+  fs.writeFileSync(sampleFile, 'PK-mock-xlsx-bytes');
+
+  const testApp = express();
+  testApp.use(
+    '/api/uploads',
+    (req, res, next) => {
+      res.locals.requestedDownloadName = typeof req.query?.name === 'string' ? req.query.name : '';
+      next();
+    },
+    express.static(BASE_UPLOAD_DIR, {
+      setHeaders: (res, filePath) => {
+        const relToUploadRoot = path.relative(BASE_UPLOAD_DIR, filePath).replace(/\\/g, '/');
+        const requestedName = res.locals?.requestedDownloadName || res.req?.query?.name || '';
+        if (relToUploadRoot.startsWith('files/') || requestedName) {
+          res.setHeader('Content-Disposition', buildContentDispositionHeader(filePath, requestedName));
+        }
+      }
+    })
+  );
+
+  const srv = http.createServer(testApp);
+  await new Promise((resolve) => srv.listen(0, '127.0.0.1', resolve));
+  const { port } = srv.address();
+
+  try {
+    const res = await fetch(
+      `http://127.0.0.1:${port}/api/uploads/files/2026-12/1796351567253-f11502b53f7d.xlsx?name=${encodeURIComponent(
+        '2025-TH_TON_KHO (Chốt).xlsx'
+      )}`
+    );
+    assert.equal(res.status, 200);
+    const cd = res.headers.get('content-disposition');
+    assert.ok(cd.includes('filename="2025-TH_TON_KHO (Chot).xlsx"'), `Actual header: ${cd}`);
+    assert.ok(
+      cd.includes("filename*=UTF-8''2025-TH_TON_KHO%20%28Ch%E1%BB%91t%29.xlsx"),
+      `Actual header: ${cd}`
+    );
+  } finally {
+    await new Promise((resolve) => srv.close(resolve));
+  }
 });
