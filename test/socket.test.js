@@ -260,3 +260,84 @@ test('Thu hồi tin nhắn: phát sự kiện thu hồi và kích hoạt Web Pus
   assert.ok(pushQueries.some((q) => q.args[0]?.where?.userId === 'B'));
   assert.ok(broadcast.some((b) => b.ev === 'message-recalled'));
 });
+
+test('Cuộc gọi đến: gửi Web Push đổ chuông và đồng bộ call-status-sync không bị lỗi JSON vòng lặp khi người nhận mở app', async () => {
+  h.setMock('conversationMember.findUnique', async () => ({}));
+  h.setMock('user.findUnique', async ({ where }) => ({
+    id: where.id,
+    displayName: `Nhân viên ${where.id}`,
+    avatarUrl: '/api/uploads/avatars/sample.jpg'
+  }));
+  h.setMock('user.update', async () => ({}));
+  h.setMock('pushSubscription.findMany', async () => []);
+
+  const setupSocketHandlers = h.requireSrc('socketHandlers');
+  let connectionHandler;
+  const fakeIo = {
+    use: () => {},
+    on(ev, fn) {
+      if (ev === 'connection') connectionHandler = fn;
+    },
+    to() {
+      return { emit: () => {} };
+    },
+    in() {
+      return { socketsLeave: () => {} };
+    },
+    emit: () => {}
+  };
+  setupSocketHandlers(fakeIo, h.prisma, new Map(), new Map());
+
+  const attach = (userId) => {
+    const handlers = {};
+    const directEmits = [];
+    const socket = {
+      id: `sock-${userId}`,
+      userId,
+      rooms: new Set(),
+      handshake: { headers: {} },
+      join: () => {},
+      to: () => ({ emit: () => {} }),
+      emit(ev, payload) {
+        // Phải tuần tự hoá JSON thành công giống hệt socket.io-parser thực tế (không chứa Timeout circular ref!)
+        const serialized = JSON.stringify(payload);
+        directEmits.push({ ev, payload: JSON.parse(serialized) });
+      },
+      on(ev, fn) {
+        handlers[ev] = fn;
+      }
+    };
+    connectionHandler(socket);
+    const fire = async (ev, payload) => {
+      await handlers[ev](payload);
+      await h.tick(20);
+    };
+    return { fire, directEmits };
+  };
+
+  const caller = attach('CALLER_1');
+  await caller.fire('call-user', {
+    userToCall: 'RECEIVER_1',
+    conversationId: 'CONV_CALL_1',
+    isVideo: false
+  });
+
+  // 1. Kiểm tra đã kích hoạt Web Push tới máy người nhận
+  const pushCalls = h.findCalls('pushSubscription', 'findMany');
+  assert.ok(pushCalls.some((c) => c.args[0]?.where?.userId === 'RECEIVER_1'));
+
+  // 2. Người nhận mở app từ màn hình khóa -> gửi register-user -> phải nhận call-status-sync tuần tự hoá JSON sạch sẽ
+  const receiverWakeup = attach('RECEIVER_1');
+  await receiverWakeup.fire('register-user');
+
+  const syncEvt = receiverWakeup.directEmits.find((e) => e.ev === 'call-status-sync');
+  assert.ok(syncEvt, 'phải trả về call-status-sync khi mở app lúc đang có cuộc gọi đến');
+  assert.equal(syncEvt.payload.hasActiveCall, true);
+  assert.equal(syncEvt.payload.callData.from, 'CALLER_1');
+  assert.equal(syncEvt.payload.callData.callerName, 'Nhân viên CALLER_1');
+  assert.equal(syncEvt.payload.callData.timeoutId, undefined);
+  assert.equal(syncEvt.payload.callData.ringPushIntervalId, undefined);
+
+  // Dọn sạch cuộc gọi
+  await caller.fire('end-call', { to: 'RECEIVER_1' });
+});

@@ -57,6 +57,32 @@ async function emitToConversationMembers(io, prisma, conversationId, eventName, 
  * @param {Map<string, Set<string>>} userSocketMap userId -> Set<socketId>
  * @param {Map<string, object>} activeCalls receiverId -> { from, callerName, callerAvatar, isVideo, conversationId, accepted }
  */
+function clearCallTimers(call) {
+  if (!call) return;
+  if (call.timeoutId) {
+    clearTimeout(call.timeoutId);
+    call.timeoutId = null;
+  }
+  if (call.ringPushIntervalId) {
+    clearInterval(call.ringPushIntervalId);
+    call.ringPushIntervalId = null;
+  }
+}
+
+// Chỉ trích xuất dữ liệu thuần JSON gửi xuống Client (loại bỏ timeoutId/ringPushIntervalId tránh lỗi Converting circular structure to JSON)
+function serializePublicCallData(call) {
+  if (!call) return null;
+  return {
+    signal: call.signal || null,
+    from: call.from,
+    callerSocketId: call.callerSocketId || null,
+    callerName: call.callerName || 'Đồng nghiệp',
+    callerAvatar: call.callerAvatar || null,
+    isVideo: Boolean(call.isVideo),
+    conversationId: call.conversationId || null
+  };
+}
+
 function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
   io.on('connection', (socket) => {
     const { contextStore } = require('./utils/context');
@@ -113,10 +139,11 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
           });
       }
 
-      // Khi người dùng định danh bản thân sau khi kết nối thành công
+      // Khi người dùng định danh bản thân sau khi kết nối thành công (hoặc vừa mở app từ thông báo cuộc gọi trên màn hình khóa)
       socket.on('register-user', async () => {
-        const hasActiveCall = activeCalls.has(currentUserId);
-        const callData = hasActiveCall ? activeCalls.get(currentUserId) : null;
+        const rawCall = activeCalls.get(currentUserId);
+        const hasActiveCall = Boolean(rawCall && !rawCall.accepted);
+        const callData = hasActiveCall ? serializePublicCallData(rawCall) : null;
         socket.emit('call-status-sync', {
           hasActiveCall,
           callData
@@ -774,6 +801,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
           const ringingTimeoutId = setTimeout(() => {
             const pendingCall = activeCalls.get(userToCall);
             if (pendingCall && pendingCall.from === currentUserId && !pendingCall.accepted) {
+              clearCallTimers(pendingCall);
               activeCalls.delete(userToCall);
               io.to(`user-${userToCall}`).emit('call-ended-by-peer');
               io.to(`user-${currentUserId}`).emit('call-ended-by-peer');
@@ -794,6 +822,40 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
           // Không giữ tiến trình sống chỉ vì bộ đếm này (giúp tắt máy chủ / chạy kiểm thử nhanh gọn)
           if (typeof ringingTimeoutId.unref === 'function') ringingTimeoutId.unref();
 
+          const callType = isVideo ? 'cuộc gọi video' : 'cuộc gọi thoại';
+          const buildIncomingPushPayload = (ringPulse = 0) => ({
+            type: 'incoming-call',
+            title: `📞 ${callerName || 'Cuộc gọi đến'}`,
+            body: `Đang gọi ${callType} cho bạn... Chạm để trả lời`,
+            url: '/',
+            tag: 'incoming-call',
+            isCall: true,
+            ringPulse,
+            conversationId,
+            icon: callerAvatar || '/pwa-192x192.png',
+            data: {
+              url: '/',
+              conversationId,
+              type: 'incoming-call'
+            }
+          });
+
+          // Đổ chuông & rung lặp lại mỗi 8 giây qua Web Push khi máy người nhận đang khóa màn hình (tối đa 4 nhịp nhắc trong 45s)
+          let ringPulseCount = 0;
+          const ringPushIntervalId = setInterval(() => {
+            const pendingCall = activeCalls.get(userToCall);
+            if (!pendingCall || pendingCall.from !== currentUserId || pendingCall.accepted || ringPulseCount >= 4) {
+              clearInterval(ringPushIntervalId);
+              return;
+            }
+            ringPulseCount += 1;
+            sendNotificationHelper(userToCall, buildIncomingPushPayload(ringPulseCount), {
+              TTL: 15,
+              urgency: 'high'
+            });
+          }, 8000);
+          if (typeof ringPushIntervalId.unref === 'function') ringPushIntervalId.unref();
+
           activeCalls.set(userToCall, {
             signal: signalData,
             from: currentUserId,
@@ -804,28 +866,11 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
             isVideo: Boolean(isVideo),
             conversationId,
             accepted: false,
-            timeoutId: ringingTimeoutId
+            timeoutId: ringingTimeoutId,
+            ringPushIntervalId
           });
 
-          const callType = isVideo ? 'cuộc gọi video' : 'cuộc gọi thoại';
-          sendNotificationHelper(
-            userToCall,
-            {
-              title: `📞 ${callerName || 'Cuộc gọi đến'}`,
-              body: `Đang gọi ${callType} cho bạn... Chạm để trả lời`,
-              url: '/',
-              tag: 'incoming-call',
-              isCall: true,
-              conversationId,
-              icon: callerAvatar || '/pwa-192x192.png',
-              data: {
-                url: '/',
-                conversationId,
-                type: 'incoming-call'
-              }
-            },
-            { TTL: 60, urgency: 'high' }
-          );
+          sendNotificationHelper(userToCall, buildIncomingPushPayload(0), { TTL: 45, urgency: 'high' });
 
           const recipientSockets = userSocketMap.get(userToCall);
           if (recipientSockets && recipientSockets.size > 0) {
@@ -853,10 +898,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
         const call = activeCalls.get(currentUserId);
         if (!call || call.from !== to) return;
 
-        if (call.timeoutId) {
-          clearTimeout(call.timeoutId);
-          call.timeoutId = null;
-        }
+        clearCallTimers(call);
         call.accepted = true;
         call.receiverSocketId = socket.id;
         activeCalls.set(currentUserId, call);
@@ -963,9 +1005,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
           if (isCallerEnding || isReceiverEnding) {
             validPeerId = to;
             endedConversationId = call.conversationId;
-            if (call.timeoutId) {
-              clearTimeout(call.timeoutId);
-            }
+            clearCallTimers(call);
             if (isCallerEnding && !call.accepted) {
               cancelledRingingReceiverId = receiverId;
             }
@@ -1033,9 +1073,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
           if (!remainingCallSockets || remainingCallSockets.size === 0) {
             for (const [receiverId, call] of activeCalls.entries()) {
               if (call.from === disconnectedUserId || receiverId === disconnectedUserId) {
-                if (call.timeoutId) {
-                  clearTimeout(call.timeoutId);
-                }
+                clearCallTimers(call);
                 activeCalls.delete(receiverId);
                 const otherUserId = call.from === disconnectedUserId ? receiverId : call.from;
                 const otherSockets = userSocketMap.get(otherUserId);
