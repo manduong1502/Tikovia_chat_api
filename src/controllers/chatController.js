@@ -11,15 +11,31 @@ const SYSTEM_USER_IDS = [
 
 /**
  * Đồng bộ trạng thái "đã đọc" sang mọi thiết bị khác của cùng người dùng
- * (điện thoại / máy tính bảng / máy tính) để tự xoá thông báo cũ và số chưa đọc trên biểu tượng ứng dụng
+ * VÀ phát sự kiện realtime `member-read` cho các thành viên khác trong phòng để hiển thị avatar đã xem kiểu Messenger
  */
 function emitReadSync(req, userId, conversationId, readAt) {
   const io = req.app.get('io');
   if (!io) return;
+  const iso = (readAt || new Date()).toISOString();
   io.to(`user-${userId}`).emit('conversation-read-sync', {
     conversationId,
-    lastReadAt: (readAt || new Date()).toISOString()
+    lastReadAt: iso
   });
+  prisma.conversationMember
+    .findMany({
+      where: { conversationId },
+      select: { userId: true }
+    })
+    .then((members) => {
+      members.forEach((m) => {
+        io.to(`user-${m.userId}`).emit('member-read', {
+          conversationId,
+          userId,
+          lastReadAt: iso
+        });
+      });
+    })
+    .catch(() => {});
 }
 
 // Tạo cuộc trò chuyện mới (1v1 hoặc nhóm)
@@ -550,6 +566,52 @@ const togglePinMessage = asyncHandler(async (req, res) => {
     message: updated.isPinned ? 'Đã ghim tin nhắn' : 'Đã bỏ ghim tin nhắn',
     chatMessage: updated
   });
+});
+
+// Lấy toàn bộ danh sách tin nhắn đang được ghim của cuộc trò chuyện (kể cả các tin ghim cũ nằm ngoài 50 tin gần nhất)
+const getPinnedMessages = asyncHandler(async (req, res) => {
+  const { conversationId } = req.params;
+  const currentUserId = req.userId;
+
+  const isMember = await prisma.conversationMember.findUnique({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    }
+  });
+
+  if (!isMember) {
+    return res.status(403).json({ error: 'Bạn không có quyền truy cập cuộc trò chuyện này' });
+  }
+
+  const pinned = await prisma.message.findMany({
+    where: {
+      conversationId,
+      isPinned: true,
+      isRecalled: false,
+      deletions: {
+        none: {
+          userId: currentUserId
+        }
+      }
+    },
+    orderBy: [{ pinnedAt: 'desc' }, { createdAt: 'desc' }],
+    take: 100,
+    include: {
+      sender: {
+        select: {
+          id: true,
+          displayName: true,
+          avatarUrl: true,
+          username: true
+        }
+      }
+    }
+  });
+
+  res.json(pinned);
 });
 
 // Tạo nhắc hẹn (Hỗ trợ tạo trực tiếp trong cuộc trò chuyện kèm tin nhắn loại 'reminder')
@@ -1235,6 +1297,7 @@ module.exports = {
   toggleMuteConversation,
   setNickname,
   togglePinMessage,
+  getPinnedMessages,
   createReminder,
   getMediaGallery,
   deleteMessageForMe,

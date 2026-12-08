@@ -209,3 +209,27 @@ test('Tạo nhóm nhanh: searchUsers không truyền query vẫn trả sẵn dan
   assert.ok(capturedArgs.where.id.notIn.includes('U1'));
   assert.ok(capturedArgs.where.id.notIn.includes('00000000-0000-0000-0000-000000000000'));
 });
+
+test('Danh sách tin ghim: chặn người ngoài phòng (403) và trả toàn bộ tin đang ghim cho thành viên', async () => {
+  h.setMock('conversationMember.findUnique', async () => null);
+  const outsider = h.mockHttp({ userId: 'OUTSIDER', params: { conversationId: 'CONV-PIN' } });
+  chat.getPinnedMessages(outsider.req, outsider.res);
+  await outsider.done;
+  assert.equal(outsider.res.statusCode, 403);
+
+  h.setMock('conversationMember.findUnique', async () => ({ userId: 'MEMBER-1' }));
+  h.setMock('message.findMany', async (args) => {
+    assert.equal(args.where.conversationId, 'CONV-PIN');
+    assert.equal(args.where.isPinned, true);
+    assert.equal(args.where.isRecalled, false);
+    return [
+      { id: 'PIN-2', type: 'text', content: 'Link tài liệu', isPinned: true, sender: { id: 'U2', displayName: 'Đức' } },
+      { id: 'PIN-1', type: 'text', content: 'SĐT hotline', isPinned: true, sender: { id: 'U1', displayName: 'Mẫn' } }
+    ];
+  });
+  const memberReq = h.mockHttp({ userId: 'MEMBER-1', params: { conversationId: 'CONV-PIN' } });
+  chat.getPinnedMessages(memberReq.req, memberReq.res);
+  await memberReq.done;
+  assert.equal(memberReq.res.statusCode, 200);
+  assert.equal(memberReq.res.body.length, 2);
+});

@@ -14,6 +14,7 @@ router.use(verifyToken);
 router.post('/conversations', chatController.createConversation);
 router.get('/conversations', chatController.getConversations);
 router.get('/conversations/:conversationId/messages', chatController.getMessages);
+router.get('/conversations/:conversationId/pinned', chatController.getPinnedMessages);
 router.post('/conversations/:conversationId/read', chatController.markConversationRead);
 router.put('/conversations/:conversationId/mute', chatController.toggleMuteConversation);
 router.post('/conversations/:conversationId/nickname', chatController.setNickname);

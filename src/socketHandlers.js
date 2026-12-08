@@ -311,7 +311,8 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
                 type,
                 content: content !== undefined && content !== null ? String(content) : null,
                 metadata: finalMetadata,
-                replyToId: safeReplyToId
+                replyToId: safeReplyToId,
+                createdAt: now
               },
               include: {
                 sender: {
@@ -367,14 +368,20 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
             tempId: tempId || null
           };
 
+          const nowIso = now.toISOString();
           conv.members.forEach((member) => {
             io.to(`user-${member.userId}`).emit('receive-message', realtimePayload);
+            io.to(`user-${member.userId}`).emit('member-read', {
+              conversationId,
+              userId: currentUserId,
+              lastReadAt: nowIso
+            });
           });
 
           // Người gửi vừa trả lời → coi như đã đọc cuộc trò chuyện trên mọi thiết bị của họ
           io.to(`user-${currentUserId}`).emit('conversation-read-sync', {
             conversationId,
-            lastReadAt: now.toISOString()
+            lastReadAt: nowIso
           });
 
           const senderName = newMessage.sender?.displayName || 'Người dùng';
@@ -655,7 +662,9 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
               sender: {
                 select: {
                   id: true,
-                  displayName: true
+                  displayName: true,
+                  avatarUrl: true,
+                  username: true
                 }
               }
             }
