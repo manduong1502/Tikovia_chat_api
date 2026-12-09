@@ -166,9 +166,23 @@ const logLimiter = rateLimit({
   message: 'Quá nhiều báo cáo lỗi từ thiết bị này.'
 });
 
+// Chống dò mã OTP / spam thông báo đẩy khôi phục mật khẩu trên từng tài khoản
+const passwordResetLimiter = rateLimit({
+  windowMs: 15 * 60 * 1000,
+  max: 8,
+  keyPrefix: 'auth-pwd-reset',
+  keyGenerator: (req) => {
+    const identifier = req.body?.identifier || req.body?.username;
+    if (!identifier || typeof identifier !== 'string') return null;
+    return `reset:${identifier.trim().toLowerCase().slice(0, 50)}`;
+  },
+  message: 'Quá nhiều yêu cầu khôi phục mật khẩu cho tài khoản này. Vui lòng thử lại sau 15 phút.'
+});
+
 module.exports = {
   authLimiter,
   loginAccountLimiter,
+  passwordResetLimiter,
   messageLimiter,
   logLimiter,
   getClientIp

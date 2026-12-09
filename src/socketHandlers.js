@@ -180,14 +180,16 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
               userId: currentUserId,
               keysP256dh,
               keysAuth,
-              userAgent
+              userAgent,
+              isActive: true
             },
             create: {
               userId: currentUserId,
               endpoint: subscription.endpoint,
               keysP256dh,
               keysAuth,
-              userAgent
+              userAgent,
+              isActive: true
             }
           });
 
@@ -396,7 +398,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
             try {
               const parsed = typeof metadata === 'string' ? JSON.parse(metadata) : metadata;
               fName = parsed?.fileName ? `: ${parsed.fileName}` : '';
-            } catch (e) {}
+            } catch (e) { }
             pushBody = `📁 Đã gửi một tệp đính kèm${fName}`;
           } else if (type === 'voice') pushBody = '🎙️ Đã gửi một tin nhắn thoại';
           else if (type === 'location') pushBody = '📍 Đã chia sẻ một vị trí';
@@ -574,7 +576,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
 
           // Nếu tin nhắn bị thu hồi là tệp đính kèm lưu trên SSD cục bộ, xóa tệp để giải phóng dung lượng
           if (['image', 'file', 'voice'].includes(oldType) && oldContent) {
-            deleteLocalFile(oldContent).catch(() => {});
+            deleteLocalFile(oldContent).catch(() => { });
           }
 
           await emitToConversationMembers(io, prisma, conversationId, 'message-recalled', {
@@ -624,7 +626,7 @@ function setupSocketHandlers(io, prisma, userSocketMap, activeCalls) {
               convInfo.members.map((m) =>
                 sendNotificationHelper(m.userId, recallPushPayload, { TTL: 300, urgency: 'high' })
               )
-            ).catch(() => {});
+            ).catch(() => { });
           }
         } catch (e) {
           logger.error('Lỗi socket thu hồi tin nhắn:', e);

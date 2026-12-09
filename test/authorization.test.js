@@ -104,12 +104,13 @@ test('Tạo cuộc trò chuyện: bỏ qua ID không tồn tại và tài khoả
   assert.ok(where.id.notIn.includes('00000000-0000-0000-0000-000000000001'));
 });
 
-test('Huỷ thông báo đẩy: chỉ xoá được thiết bị của chính mình', async () => {
+test('Huỷ thông báo đẩy khi đăng xuất: chỉ tắt nhận tin của chính mình và giữ liên kết nhận OTP', async () => {
   const { req, res, done } = h.mockHttp({ userId: 'U1', body: { endpoint: 'https://fcm.googleapis.com/fcm/send/VICTIM' } });
   push.unsubscribe(req, res);
   await done;
-  const del = h.findCalls('pushSubscription', 'deleteMany')[0];
-  assert.equal(del.args[0].where.userId, 'U1');
+  const upd = h.findCalls('pushSubscription', 'updateMany')[0];
+  assert.equal(upd.args[0].where.userId, 'U1');
+  assert.equal(upd.args[0].data.isActive, false);
 });
 
 test('Đăng ký thông báo đẩy: từ chối endpoint trỏ vào mạng nội bộ', async () => {
@@ -232,4 +233,103 @@ test('Danh sách tin ghim: chặn người ngoài phòng (403) và trả toàn b
   await memberReq.done;
   assert.equal(memberReq.res.statusCode, 200);
   assert.equal(memberReq.res.body.length, 2);
+});
+
+test('Quên mật khẩu: từ chối rõ ràng khi tài khoản chưa từng đăng ký thông báo trên thiết bị nào', async () => {
+  h.setMock('user.findFirst', async () => ({ id: 'U-NOPUSH', username: 'nv_moi', displayName: 'NV Mới' }));
+  h.setMock('pushSubscription.count', async () => 0);
+
+  const ctx = h.mockHttp({ body: { identifier: 'nv_moi' } });
+  await auth.requestPasswordResetOtp(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 400);
+  assert.match(ctx.res.body.error, /chưa từng bật Thông báo/i);
+});
+
+test('Quên mật khẩu: gửi OTP 6 số, chặn spam cooldown, huỷ sau 5 lần đoán sai và nâng tokenVersion khi đúng OTP', async () => {
+  const resetStore = h.requireSrc('utils/passwordResetStore');
+  await resetStore.clearPasswordResetOtp('U-OTP');
+
+  h.setMock('user.findFirst', async () => ({
+    id: 'U-OTP',
+    username: 'bone',
+    displayName: 'Q.Giao',
+    tokenVersion: 2
+  }));
+  h.setMock('pushSubscription.count', async () => 0);
+  h.setMock('pushSubscription.findMany', async () => []);
+
+  let emittedOtp = null;
+  const fakePhoneSocket = {
+    id: 'phone-1',
+    data: { tokenVersion: 2 },
+    emit: () => {},
+    disconnect: () => {}
+  };
+  const io = {
+    in: () => ({ fetchSockets: async () => [fakePhoneSocket] }),
+    to: () => ({
+      emit: (ev, payload) => {
+        if (ev === 'password-reset-otp') emittedOtp = payload.code;
+      }
+    })
+  };
+
+  // 1. Yêu cầu mã OTP lần đầu thành công
+  let ctx = h.mockHttp({ io, body: { identifier: 'bone' } });
+  await auth.requestPasswordResetOtp(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.match(emittedOtp, /^\d{6}$/);
+
+  // 2. Bấm gửi lại ngay lập tức bị chặn 429 cooldown 45s
+  ctx = h.mockHttp({ io, body: { identifier: 'bone' } });
+  await auth.requestPasswordResetOtp(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 429);
+
+  // 3. Đoán sai 5 lần liên tiếp -> mã OTP tự huỷ chống brute-force
+  const wrongOtp = emittedOtp === '000000' ? '999999' : '000000';
+  for (let attempt = 1; attempt <= 5; attempt++) {
+    const bad = h.mockHttp({ io, body: { identifier: 'bone', otp: wrongOtp, newPassword: 'NewPassword123' } });
+    await auth.resetPasswordWithOtp(bad.req, bad.res);
+    await bad.done;
+    assert.equal(bad.res.statusCode, 400);
+  }
+  assert.equal(h.findCalls('user', 'update').length, 0);
+
+  // Thử lại bằng chính mã cũ sau khi đã bị huỷ -> vẫn từ chối 400
+  const burned = h.mockHttp({ io, body: { identifier: 'bone', otp: emittedOtp, newPassword: 'NewPassword123' } });
+  await auth.resetPasswordWithOtp(burned.req, burned.res);
+  await burned.done;
+  assert.equal(burned.res.statusCode, 400);
+
+  // 4. Cấp mã mới và nhập đúng OTP -> đổi mật khẩu, nâng tokenVersion = 3, trả JWT mới
+  emittedOtp = null;
+  ctx = h.mockHttp({ io, body: { identifier: 'bone' } });
+  await auth.requestPasswordResetOtp(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.match(emittedOtp, /^\d{6}$/);
+
+  h.setMock('user.update', async ({ data }) => {
+    assert.deepEqual(data.tokenVersion, { increment: 1 });
+    assert.ok(await bcrypt.compare('MatKhauMoi2026', data.passwordHash));
+    return {
+      id: 'U-OTP',
+      username: 'bone',
+      displayName: 'Q.Giao',
+      avatarUrl: null,
+      phone: '0702536927',
+      status: 'online',
+      tokenVersion: 3
+    };
+  });
+
+  const okCtx = h.mockHttp({ io, body: { identifier: 'bone', otp: emittedOtp, newPassword: 'MatKhauMoi2026' } });
+  await auth.resetPasswordWithOtp(okCtx.req, okCtx.res);
+  await okCtx.done;
+  assert.equal(okCtx.res.statusCode, 200);
+  assert.equal(jwt.decode(okCtx.res.body.token).tv, 3);
+  assert.equal(okCtx.res.body.user.tokenVersion, undefined);
 });

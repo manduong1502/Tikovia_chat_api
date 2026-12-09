@@ -2,6 +2,13 @@ const bcrypt = require('bcryptjs');
 const prisma = require('../db');
 const { deleteLocalFile, isValidAvatarUrl } = require('../utils/storage');
 const { signUserToken, setCachedTokenVersion } = require('../utils/session');
+const { sendNotificationHelper } = require('./pushController');
+const {
+  getOtpCooldownRemainingSec,
+  createPasswordResetOtp,
+  verifyAndConsumePasswordResetOtp,
+  clearPasswordResetOtp
+} = require('../utils/passwordResetStore');
 
 const MIN_PASSWORD_LENGTH = 8;
 
@@ -316,10 +323,232 @@ async function updateProfile(req, res) {
   }
 }
 
+/**
+ * Tìm tài khoản nhân viên theo Tên đăng nhập (ưu tiên chính xác) hoặc Số điện thoại
+ */
+async function resolveUserForPasswordReset(rawIdentifier) {
+  const cleanId = typeof rawIdentifier === 'string' ? rawIdentifier.trim() : '';
+  if (!cleanId || cleanId.length > 50) {
+    return { error: 'Vui lòng nhập tên đăng nhập hoặc số điện thoại hợp lệ' };
+  }
+
+  const byUsername = await prisma.user.findFirst({
+    where: {
+      username: { equals: cleanId, mode: 'insensitive' },
+      id: { notIn: SYSTEM_USER_IDS }
+    }
+  });
+  if (byUsername) {
+    return { user: byUsername };
+  }
+
+  const byPhoneList = await prisma.user.findMany({
+    where: {
+      phone: cleanId,
+      id: { notIn: SYSTEM_USER_IDS }
+    },
+    take: 3
+  });
+
+  if (byPhoneList.length > 1) {
+    return {
+      error: 'Có nhiều tài khoản cùng dùng số điện thoại này. Vui lòng nhập chính xác Tên đăng nhập của bạn.'
+    };
+  }
+  if (byPhoneList.length === 1) {
+    return { user: byPhoneList[0] };
+  }
+
+  return { error: 'Không tìm thấy tài khoản khớp với tên đăng nhập hoặc số điện thoại này' };
+}
+
+// Bước 1 Quên mật khẩu: Gửi mã OTP 6 chữ số qua Thông báo đẩy (Web Push) về điện thoại của tài khoản đó
+async function requestPasswordResetOtp(req, res) {
+  try {
+    const { identifier } = req.body || {};
+    const resolved = await resolveUserForPasswordReset(identifier);
+    if (resolved.error) {
+      return res.status(400).json({ error: resolved.error });
+    }
+    const { user } = resolved;
+
+    const cooldownSec = await getOtpCooldownRemainingSec(user.id);
+    if (cooldownSec > 0) {
+      return res.status(429).json({
+        error: `Mã OTP vừa được gửi. Vui lòng chờ ${cooldownSec} giây trước khi yêu cầu gửi lại.`,
+        cooldownSeconds: cooldownSec
+      });
+    }
+
+    const io = req.app.get('io');
+    let activeSocketCount = 0;
+    if (io) {
+      try {
+        const sockets = await io.in(`user-${user.id}`).fetchSockets();
+        activeSocketCount = Array.isArray(sockets) ? sockets.length : 0;
+      } catch (e) {}
+    }
+
+    const savedPushCount = await prisma.pushSubscription.count({
+      where: { userId: user.id }
+    });
+
+    if (savedPushCount === 0 && activeSocketCount === 0) {
+      return res.status(400).json({
+        error:
+          'Tài khoản này chưa từng bật Thông báo trên điện thoại hoặc trình duyệt nào nên không thể nhận mã OTP tự động. Vui lòng liên hệ Quản trị viên (IT) để cấp lại mật khẩu.'
+      });
+    }
+
+    const { code, expiresInSeconds, cooldownSeconds } = await createPasswordResetOtp(user.id);
+
+    const pushResult = await sendNotificationHelper(
+      user.id,
+      {
+        title: 'Mã khôi phục mật khẩu ChatTikovia',
+        body: `Mã OTP của bạn là: ${code} (hiệu lực 5 phút). Tuyệt đối không chia sẻ mã này cho người khác.`,
+        icon: '/pwa-192x192.png',
+        tag: `otp-${Date.now()}`,
+        type: 'password-reset-otp',
+        data: {
+          url: '/',
+          type: 'password-reset-otp'
+        }
+      },
+      {
+        includeLoggedOutDevices: true,
+        TTL: 300,
+        urgency: 'high'
+      }
+    );
+
+    if (io && activeSocketCount > 0) {
+      io.to(`user-${user.id}`).emit('password-reset-otp', {
+        code,
+        expiresInSeconds
+      });
+    }
+
+    if (pushResult.sent === 0 && activeSocketCount === 0) {
+      await clearPasswordResetOtp(user.id);
+      return res.status(400).json({
+        error:
+          'Thiết bị nhận thông báo cũ của tài khoản này đã hết hiệu lực kết nối. Vui lòng liên hệ Quản trị viên (IT) để cấp lại mật khẩu.'
+      });
+    }
+
+    return res.json({
+      message: 'Đã gửi mã OTP 6 chữ số về thiết bị nhận thông báo của bạn.',
+      username: user.username,
+      displayName: user.displayName,
+      sentDevices: Math.max(pushResult.sent, activeSocketCount > 0 ? 1 : 0),
+      expiresInSeconds,
+      cooldownSeconds
+    });
+  } catch (error) {
+    console.error('Lỗi gửi mã OTP khôi phục mật khẩu:', error);
+    return res.status(500).json({ error: 'Đã xảy ra lỗi hệ thống khi gửi mã OTP' });
+  }
+}
+
+// Bước 2 Quên mật khẩu: Xác thực mã OTP 6 số, đặt mật khẩu mới, thu hồi mọi phiên cũ và đăng nhập ngay
+async function resetPasswordWithOtp(req, res) {
+  try {
+    const { identifier, otp, newPassword } = req.body || {};
+
+    if (!otp || !/^\d{6}$/.test(String(otp).trim())) {
+      return res.status(400).json({ error: 'Mã OTP phải gồm đúng 6 chữ số' });
+    }
+
+    if (typeof newPassword !== 'string' || newPassword.length < MIN_PASSWORD_LENGTH || newPassword.length > 72) {
+      return res.status(400).json({ error: `Mật khẩu mới phải từ ${MIN_PASSWORD_LENGTH}-72 ký tự` });
+    }
+
+    const resolved = await resolveUserForPasswordReset(identifier);
+    if (resolved.error) {
+      return res.status(400).json({ error: resolved.error });
+    }
+    const { user } = resolved;
+
+    const verification = await verifyAndConsumePasswordResetOtp(user.id, otp);
+    if (!verification.valid) {
+      if (verification.reason === 'TOO_MANY_ATTEMPTS') {
+        return res.status(400).json({
+          error: 'Mã OTP đã bị huỷ do nhập sai quá 5 lần. Vui lòng bấm gửi mã mới.'
+        });
+      }
+      if (verification.reason === 'MISMATCH') {
+        return res.status(400).json({
+          error: `Mã OTP không chính xác (còn ${verification.remainingAttempts} lần thử).`
+        });
+      }
+      return res.status(400).json({
+        error: 'Mã OTP đã hết hạn hoặc chưa được yêu cầu. Vui lòng bấm gửi mã mới.'
+      });
+    }
+
+    const passwordHash = await bcrypt.hash(newPassword, 10);
+    const updatedUser = await prisma.user.update({
+      where: { id: user.id },
+      data: {
+        passwordHash,
+        tokenVersion: { increment: 1 },
+        status: 'online',
+        lastSeen: new Date()
+      },
+      select: {
+        id: true,
+        username: true,
+        displayName: true,
+        avatarUrl: true,
+        phone: true,
+        status: true,
+        tokenVersion: true
+      }
+    });
+
+    const { tokenVersion: newTokenVersion, ...safeUser } = updatedUser;
+    setCachedTokenVersion(user.id, newTokenVersion);
+
+    // Tắt nhận thông báo chat trên các phiên cũ cho tới khi thiết bị đó đăng nhập lại bằng mật khẩu mới
+    await prisma.pushSubscription
+      .updateMany({
+        where: { userId: user.id },
+        data: { isActive: false }
+      })
+      .catch(() => {});
+
+    // Đăng xuất tức thì mọi phiên Socket cũ
+    const io = req.app.get('io');
+    if (io) {
+      try {
+        const sockets = await io.in(`user-${user.id}`).fetchSockets();
+        sockets.forEach((s) => {
+          if ((Number(s.data?.tokenVersion) || 0) === newTokenVersion) return;
+          s.emit('force-logout', { reason: 'password-reset' });
+          s.disconnect(true);
+        });
+      } catch (e) {}
+    }
+
+    const token = signUserToken(user.id, newTokenVersion);
+    return res.json({
+      message: 'Đặt lại mật khẩu thành công',
+      token,
+      user: safeUser
+    });
+  } catch (error) {
+    console.error('Lỗi đặt lại mật khẩu bằng OTP:', error);
+    return res.status(500).json({ error: 'Đã xảy ra lỗi hệ thống khi đặt lại mật khẩu' });
+  }
+}
+
 module.exports = {
   register,
   login,
   searchUsers,
   getCurrentUser,
-  updateProfile
+  updateProfile,
+  requestPasswordResetOtp,
+  resetPasswordWithOtp
 };

@@ -146,6 +146,8 @@ model PushSubscription {
   keysP256dh String
   keysAuth   String
   userAgent  String?
+  // Tắt nhận tin nhắn/cuộc gọi khi đăng xuất (isActive = false), nhưng vẫn giữ liên kết thiết bị tin cậy để nhận mã OTP Quên mật khẩu
+  isActive   Boolean  @default(true)
   createdAt  DateTime @default(now())
   updatedAt  DateTime @default(now()) @updatedAt
 

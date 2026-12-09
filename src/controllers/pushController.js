@@ -148,14 +148,16 @@ const subscribe = async (req, res) => {
         userId,
         keysP256dh,
         keysAuth,
-        userAgent
+        userAgent,
+        isActive: true
       },
       create: {
         userId,
         endpoint: finalSubscription.endpoint,
         keysP256dh,
         keysAuth,
-        userAgent
+        userAgent,
+        isActive: true
       }
     });
 
@@ -181,10 +183,15 @@ const unsubscribe = async (req, res) => {
 
   try {
     if (targetEndpoint && userId) {
-      await prisma.pushSubscription.deleteMany({
+      // Đánh dấu ngưng nhận thông báo chat/cuộc gọi khi đăng xuất (isActive: false),
+      // nhưng vẫn giữ liên kết thiết bị cuối cùng của userId để nhận mã OTP nếu quên mật khẩu
+      await prisma.pushSubscription.updateMany({
         where: {
           endpoint: String(targetEndpoint),
           userId
+        },
+        data: {
+          isActive: false
         }
       });
     }
@@ -285,8 +292,9 @@ const sendNotificationHelper = async (userId, payload, customOptions = {}) => {
   try {
     if (!userId) return { sent: 0, total: 0, errors: [] };
 
+    const includeLoggedOutDevices = Boolean(customOptions.includeLoggedOutDevices);
     const subscriptions = await prisma.pushSubscription.findMany({
-      where: { userId }
+      where: includeLoggedOutDevices ? { userId } : { userId, isActive: true }
     });
 
     if (subscriptions.length === 0) {
