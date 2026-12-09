@@ -333,3 +333,67 @@ test('Quên mật khẩu: gửi OTP 6 số, chặn spam cooldown, huỷ sau 5 l�
   assert.equal(jwt.decode(okCtx.res.body.token).tv, 3);
   assert.equal(okCtx.res.body.user.tokenVersion, undefined);
 });
+
+test('Ghim cuộc hội thoại: chặn người ngoài phòng (403) và lưu isPinned riêng cho thành viên', async () => {
+  h.setMock('conversationMember.findUnique', async () => null);
+  const outsider = h.mockHttp({ userId: 'OUTSIDER', params: { conversationId: 'C1' }, body: { isPinned: true } });
+  chat.togglePinConversation(outsider.req, outsider.res, outsider.next);
+  await outsider.done;
+  assert.equal(outsider.res.statusCode, 403);
+
+  h.setMock('conversationMember.findUnique', async () => ({ userId: 'U1', conversationId: 'C1', isPinned: false }));
+  const memberReq = h.mockHttp({ userId: 'U1', params: { conversationId: 'C1' }, body: { isPinned: true } });
+  chat.togglePinConversation(memberReq.req, memberReq.res, memberReq.next);
+  await memberReq.done;
+  assert.equal(memberReq.res.statusCode, 200);
+  assert.equal(memberReq.res.body.isPinned, true);
+  const upd = h.findCalls('conversationMember', 'update')[0];
+  assert.equal(upd.args[0].data.isPinned, true);
+  assert.ok(upd.args[0].data.pinnedAt instanceof Date);
+});
+
+test('Xóa cuộc hội thoại ở phía tôi: đánh dấu xóa toàn bộ tin cũ của riêng user và đặt deletedAt', async () => {
+  h.setMock('conversationMember.findUnique', async () => ({ userId: 'U1', conversationId: 'C-DEL' }));
+  h.setMock('message.findMany', async () => [{ id: 'M1' }, { id: 'M2' }]);
+
+  const ctx = h.mockHttp({ userId: 'U1', params: { conversationId: 'C-DEL' } });
+  chat.deleteConversationForMe(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+
+  const bulkIns = h.findCalls('messageDeletion', 'createMany')[0];
+  assert.equal(bulkIns.args[0].data.length, 2);
+  assert.ok(bulkIns.args[0].data.every((row) => row.userId === 'U1'));
+
+  const memberUpd = h.findCalls('conversationMember', 'update')[0];
+  assert.ok(memberUpd.args[0].data.deletedAt instanceof Date);
+  assert.equal(memberUpd.args[0].data.isPinned, false);
+});
+
+test('Xóa nhiều tin nhắn ở phía tôi: chặn IDOR sang phòng khác (403) và cho phép xóa hàng loạt trong phòng của mình', async () => {
+  h.setMock('message.findMany', async () => [
+    { id: 'M-OWN', conversationId: 'C-OWN' },
+    { id: 'M-SECRET', conversationId: 'C-SECRET' }
+  ]);
+  h.setMock('conversationMember.findMany', async () => [{ conversationId: 'C-OWN' }]);
+
+  const idorCtx = h.mockHttp({ userId: 'U1', body: { messageIds: ['M-OWN', 'M-SECRET'] } });
+  chat.bulkDeleteMessagesForMe(idorCtx.req, idorCtx.res, idorCtx.next);
+  await idorCtx.done;
+  assert.equal(idorCtx.res.statusCode, 403);
+  assert.equal(h.findCalls('messageDeletion', 'createMany').length, 0);
+
+  h.resetMocks();
+  h.setMock('message.findMany', async () => [
+    { id: 'M1', conversationId: 'C-OWN' },
+    { id: 'M2', conversationId: 'C-OWN' }
+  ]);
+  h.setMock('conversationMember.findMany', async () => [{ conversationId: 'C-OWN' }]);
+
+  const okCtx = h.mockHttp({ userId: 'U1', body: { messageIds: ['M1', 'M2'] } });
+  chat.bulkDeleteMessagesForMe(okCtx.req, okCtx.res, okCtx.next);
+  await okCtx.done;
+  assert.equal(okCtx.res.statusCode, 200);
+  assert.deepEqual(okCtx.res.body.deletedIds, ['M1', 'M2']);
+  assert.equal(h.findCalls('messageDeletion', 'createMany').length, 1);
+});

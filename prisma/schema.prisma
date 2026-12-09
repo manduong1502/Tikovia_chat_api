@@ -62,6 +62,9 @@ model ConversationMember {
   role           String       @default("member") // "creator", "admin", "member"
   lastReadAt     DateTime     @default(now())
   isMuted        Boolean      @default(false)
+  isPinned       Boolean      @default(false)
+  pinnedAt       DateTime?
+  deletedAt      DateTime?
   joinedAt       DateTime     @default(now())
 
   @@id([conversationId, userId])

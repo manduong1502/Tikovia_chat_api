@@ -97,6 +97,12 @@ const createConversation = asyncHandler(async (req, res) => {
     });
 
     if (existing) {
+      await prisma.conversationMember
+        .updateMany({
+          where: { conversationId: existing.id, userId: currentUserId, deletedAt: { not: null } },
+          data: { deletedAt: null }
+        })
+        .catch(() => {});
       return res.json(existing);
     }
   }
@@ -179,17 +185,30 @@ const getConversations = asyncHandler(async (req, res) => {
     select: {
       conversationId: true,
       lastReadAt: true,
-      isMuted: true
+      isMuted: true,
+      isPinned: true,
+      pinnedAt: true,
+      deletedAt: true
     }
   });
 
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   if (memberRecords.length === 0) {
     return res.json([]);
   }
 
   const conversationIds = memberRecords.map((c) => c.conversationId);
   const memberMetaMap = new Map(
-    memberRecords.map((m) => [m.conversationId, { lastReadAt: m.lastReadAt, isMuted: m.isMuted }])
+    memberRecords.map((m) => [
+      m.conversationId,
+      {
+        lastReadAt: m.lastReadAt,
+        isMuted: m.isMuted,
+        isPinned: Boolean(m.isPinned),
+        pinnedAt: m.pinnedAt || null,
+        deletedAt: m.deletedAt || null
+      }
+    ])
   );
 
   const conversations = await prisma.conversation.findMany({
@@ -254,15 +273,40 @@ const getConversations = asyncHandler(async (req, res) => {
     (unreadRows || []).map((row) => [row.conversationId, Number(row.unreadCount) || 0])
   );
 
-  const enrichedConversations = conversations.map((conv) => {
-    const meta = memberMetaMap.get(conv.id) || { lastReadAt: new Date(0), isMuted: false };
-    return {
-      ...conv,
-      unreadCount: unreadMap.get(conv.id) || 0,
-      isMuted: Boolean(meta.isMuted),
-      lastReadAt: meta.lastReadAt
-    };
-  });
+  const enrichedConversations = conversations
+    .filter((conv) => {
+      const meta = memberMetaMap.get(conv.id);
+      if (!meta?.deletedAt) return true;
+      const latestMsg = conv.messages?.[0];
+      return Boolean(latestMsg && new Date(latestMsg.createdAt) > new Date(meta.deletedAt));
+    })
+    .map((conv) => {
+      const meta = memberMetaMap.get(conv.id) || {
+        lastReadAt: new Date(0),
+        isMuted: false,
+        isPinned: false,
+        pinnedAt: null
+      };
+      return {
+        ...conv,
+        unreadCount: unreadMap.get(conv.id) || 0,
+        isMuted: Boolean(meta.isMuted),
+        isPinned: Boolean(meta.isPinned),
+        pinnedAt: meta.pinnedAt,
+        lastReadAt: meta.lastReadAt
+      };
+    })
+    .sort((a, b) => {
+      if (Boolean(a.isPinned) !== Boolean(b.isPinned)) {
+        return a.isPinned ? -1 : 1;
+      }
+      if (a.isPinned && b.isPinned) {
+        const pa = a.pinnedAt ? new Date(a.pinnedAt).getTime() : 0;
+        const pb = b.pinnedAt ? new Date(b.pinnedAt).getTime() : 0;
+        if (pb !== pa) return pb - pa;
+      }
+      return new Date(b.updatedAt).getTime() - new Date(a.updatedAt).getTime();
+    });
 
   res.json(enrichedConversations);
 });
@@ -370,6 +414,7 @@ const getMessages = asyncHandler(async (req, res) => {
       .catch(() => {});
   }
 
+  res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
   res.json(messages.reverse());
 });
 
@@ -901,6 +946,173 @@ const deleteMessageForMe = asyncHandler(async (req, res) => {
   res.json({ message: 'Đã xóa tin nhắn đối với bạn', messageId });
 });
 
+// Xóa hàng loạt tin nhắn đã chọn ở phía tôi (chế độ Chọn nhiều tin nhắn kiểu Zalo)
+const bulkDeleteMessagesForMe = asyncHandler(async (req, res) => {
+  const currentUserId = req.userId;
+  const rawIds = req.body?.messageIds;
+
+  if (!Array.isArray(rawIds) || rawIds.length === 0) {
+    return res.status(400).json({ error: 'Danh sách tin nhắn cần xóa không hợp lệ' });
+  }
+  if (rawIds.length > 200) {
+    return res.status(400).json({ error: 'Mỗi lần chỉ có thể xóa tối đa 200 tin nhắn' });
+  }
+
+  const uniqueIds = Array.from(new Set(rawIds.map((id) => String(id).trim()).filter(Boolean)));
+  const foundMessages = await prisma.message.findMany({
+    where: { id: { in: uniqueIds } },
+    select: { id: true, conversationId: true }
+  });
+
+  if (foundMessages.length === 0) {
+    return res.json({ message: 'Đã xóa các tin nhắn đã chọn', deletedIds: [] });
+  }
+
+  const convIds = Array.from(new Set(foundMessages.map((m) => m.conversationId)));
+  const memberships = await prisma.conversationMember.findMany({
+    where: {
+      userId: currentUserId,
+      conversationId: { in: convIds }
+    },
+    select: { conversationId: true }
+  });
+
+  const allowedConvSet = new Set(memberships.map((m) => m.conversationId));
+  if (convIds.some((cid) => !allowedConvSet.has(cid))) {
+    return res.status(403).json({ error: 'Bạn không có quyền thao tác trên tin nhắn thuộc phòng khác' });
+  }
+
+  const validIds = foundMessages.map((m) => m.id);
+  await prisma.messageDeletion.createMany({
+    data: validIds.map((messageId) => ({
+      messageId,
+      userId: currentUserId
+    })),
+    skipDuplicates: true
+  });
+
+  return res.json({
+    message: `Đã xóa ${validIds.length} tin nhắn ở phía bạn`,
+    deletedIds: validIds
+  });
+});
+
+// Ghim hoặc bỏ ghim cuộc hội thoại lên đầu danh sách của riêng người dùng hiện tại
+const togglePinConversation = asyncHandler(async (req, res) => {
+  const { conversationId } = req.params;
+  const currentUserId = req.userId;
+
+  const member = await prisma.conversationMember.findUnique({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    }
+  });
+
+  if (!member) {
+    return res.status(403).json({ error: 'Bạn không phải thành viên cuộc hội thoại này' });
+  }
+
+  const nextPinned =
+    typeof req.body?.isPinned === 'boolean' ? req.body.isPinned : !Boolean(member.isPinned);
+  const nextPinnedAt = nextPinned ? new Date() : null;
+
+  await prisma.conversationMember.update({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    },
+    data: {
+      isPinned: nextPinned,
+      pinnedAt: nextPinnedAt
+    }
+  });
+
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`user-${currentUserId}`).emit('conversation-pin-sync', {
+      conversationId,
+      isPinned: nextPinned,
+      pinnedAt: nextPinnedAt ? nextPinnedAt.toISOString() : null
+    });
+  }
+
+  return res.json({
+    conversationId,
+    isPinned: nextPinned,
+    pinnedAt: nextPinnedAt
+  });
+});
+
+// Xóa cuộc hội thoại ở phía tôi (ẩn khỏi danh sách & xóa lịch sử cũ của riêng tôi, không ảnh hưởng người khác)
+const deleteConversationForMe = asyncHandler(async (req, res) => {
+  const { conversationId } = req.params;
+  const currentUserId = req.userId;
+
+  const member = await prisma.conversationMember.findUnique({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    }
+  });
+
+  if (!member) {
+    return res.status(403).json({ error: 'Bạn không phải thành viên cuộc hội thoại này' });
+  }
+
+  const existingMsgs = await prisma.message.findMany({
+    where: {
+      conversationId,
+      deletions: { none: { userId: currentUserId } }
+    },
+    select: { id: true }
+  });
+
+  if (existingMsgs.length > 0) {
+    await prisma.messageDeletion.createMany({
+      data: existingMsgs.map((m) => ({
+        messageId: m.id,
+        userId: currentUserId
+      })),
+      skipDuplicates: true
+    });
+  }
+
+  const now = new Date();
+  await prisma.conversationMember.update({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    },
+    data: {
+      deletedAt: now,
+      lastReadAt: now,
+      isPinned: false,
+      pinnedAt: null
+    }
+  });
+
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`user-${currentUserId}`).emit('conversation-deleted-for-me', {
+      conversationId
+    });
+  }
+
+  return res.json({
+    deleted: true,
+    conversationId
+  });
+});
+
 // Thêm thành viên vào nhóm (Hỗ trợ cả memberIds và userIds từ client)
 const addGroupMembers = asyncHandler(async (req, res) => {
   const { conversationId } = req.params;
@@ -1295,12 +1507,15 @@ module.exports = {
   getMessages,
   markConversationRead,
   toggleMuteConversation,
+  togglePinConversation,
+  deleteConversationForMe,
   setNickname,
   togglePinMessage,
   getPinnedMessages,
   createReminder,
   getMediaGallery,
   deleteMessageForMe,
+  bulkDeleteMessagesForMe,
   addGroupMembers,
   removeGroupMember,
   updateGroupDetails

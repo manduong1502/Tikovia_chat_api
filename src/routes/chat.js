@@ -17,8 +17,11 @@ router.get('/conversations/:conversationId/messages', chatController.getMessages
 router.get('/conversations/:conversationId/pinned', chatController.getPinnedMessages);
 router.post('/conversations/:conversationId/read', chatController.markConversationRead);
 router.put('/conversations/:conversationId/mute', chatController.toggleMuteConversation);
+router.put('/conversations/:conversationId/pin', chatController.togglePinConversation);
+router.delete('/conversations/:conversationId/for-me', chatController.deleteConversationForMe);
 router.post('/conversations/:conversationId/nickname', chatController.setNickname);
 router.put('/messages/:messageId/pin', chatController.togglePinMessage);
+router.post('/messages/bulk-delete-for-me', chatController.bulkDeleteMessagesForMe);
 router.post('/messages/:messageId/delete-for-me', chatController.deleteMessageForMe);
 router.post('/reminders', chatController.createReminder);
 router.get('/conversations/:conversationId/media', chatController.getMediaGallery);
