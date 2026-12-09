@@ -188,6 +188,7 @@ const getConversations = asyncHandler(async (req, res) => {
       isMuted: true,
       isPinned: true,
       pinnedAt: true,
+      categoryTagId: true,
       deletedAt: true
     }
   });
@@ -206,6 +207,7 @@ const getConversations = asyncHandler(async (req, res) => {
         isMuted: m.isMuted,
         isPinned: Boolean(m.isPinned),
         pinnedAt: m.pinnedAt || null,
+        categoryTagId: m.categoryTagId || null,
         deletedAt: m.deletedAt || null
       }
     ])
@@ -285,7 +287,8 @@ const getConversations = asyncHandler(async (req, res) => {
         lastReadAt: new Date(0),
         isMuted: false,
         isPinned: false,
-        pinnedAt: null
+        pinnedAt: null,
+        categoryTagId: null
       };
       return {
         ...conv,
@@ -293,6 +296,7 @@ const getConversations = asyncHandler(async (req, res) => {
         isMuted: Boolean(meta.isMuted),
         isPinned: Boolean(meta.isPinned),
         pinnedAt: meta.pinnedAt,
+        categoryTagId: meta.categoryTagId || null,
         lastReadAt: meta.lastReadAt
       };
     })
@@ -486,6 +490,55 @@ const toggleMuteConversation = asyncHandler(async (req, res) => {
     message: updated.isMuted ? 'Đã tắt thông báo cuộc trò chuyện' : 'Đã bật thông báo cuộc trò chuyện',
     conversationId,
     isMuted: updated.isMuted
+  });
+});
+
+// Gắn hoặc gỡ thẻ phân loại (kiểu Zalo) cho từng cuộc hội thoại của người dùng hiện tại
+const setConversationCategoryTag = asyncHandler(async (req, res) => {
+  const { conversationId } = req.params;
+  const currentUserId = req.userId;
+
+  const member = await prisma.conversationMember.findUnique({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    }
+  });
+
+  if (!member) {
+    return res.status(403).json({ error: 'Bạn không phải thành viên cuộc trò chuyện này' });
+  }
+
+  const rawTagId = req.body?.tagId;
+  const nextTagId =
+    typeof rawTagId === 'string' && rawTagId.trim()
+      ? rawTagId.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) || null
+      : null;
+
+  await prisma.conversationMember.update({
+    where: {
+      conversationId_userId: {
+        conversationId,
+        userId: currentUserId
+      }
+    },
+    data: { categoryTagId: nextTagId }
+  });
+
+  const io = req.app.get('io');
+  if (io) {
+    io.to(`user-${currentUserId}`).emit('conversation-tag-sync', {
+      conversationId,
+      categoryTagId: nextTagId
+    });
+  }
+
+  res.json({
+    message: nextTagId ? 'Đã gắn thẻ phân loại cho cuộc hội thoại' : 'Đã gỡ thẻ phân loại',
+    conversationId,
+    categoryTagId: nextTagId
   });
 });
 
@@ -1599,6 +1652,7 @@ module.exports = {
   markConversationRead,
   toggleMuteConversation,
   togglePinConversation,
+  setConversationCategoryTag,
   deleteConversationForMe,
   deleteConversationForEveryone,
   setNickname,

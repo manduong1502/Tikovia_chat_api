@@ -18,6 +18,7 @@ model User {
   lastSeen             DateTime             @default(now())
   // Tăng lên mỗi khi đổi mật khẩu → mọi token cũ (máy khác) lập tức mất hiệu lực
   tokenVersion         Int                  @default(0)
+  categoryTags         String?
   createdAt            DateTime             @default(now())
   updatedAt            DateTime             @updatedAt
   conversations        ConversationMember[]
@@ -64,6 +65,7 @@ model ConversationMember {
   isMuted        Boolean      @default(false)
   isPinned       Boolean      @default(false)
   pinnedAt       DateTime?
+  categoryTagId  String?
   deletedAt      DateTime?
   joinedAt       DateTime     @default(now())
 

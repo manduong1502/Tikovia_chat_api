@@ -18,6 +18,7 @@ router.get('/conversations/:conversationId/pinned', chatController.getPinnedMess
 router.post('/conversations/:conversationId/read', chatController.markConversationRead);
 router.put('/conversations/:conversationId/mute', chatController.toggleMuteConversation);
 router.put('/conversations/:conversationId/pin', chatController.togglePinConversation);
+router.put('/conversations/:conversationId/tag', chatController.setConversationCategoryTag);
 router.delete('/conversations/:conversationId/for-me', chatController.deleteConversationForMe);
 router.delete('/conversations/:conversationId', chatController.deleteConversationForEveryone);
 router.post('/conversations/:conversationId/nickname', chatController.setNickname);

@@ -11,6 +11,7 @@ router.post('/forgot-password/reset', authLimiter, passwordResetLimiter, authCon
 router.get('/search', verifyToken, authController.searchUsers);
 router.get('/me', verifyToken, authController.getCurrentUser);
 router.put('/profile', verifyToken, authController.updateProfile);
+router.put('/category-tags', verifyToken, authController.updateCategoryTags);
 router.get('/admin/users', verifyToken, authController.adminListUsers);
 router.delete('/admin/users/:targetUserId', verifyToken, authController.adminDeleteUser);
 

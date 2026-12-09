@@ -516,3 +516,73 @@ test('Quản trị tài khoản (Admin): chỉ duy nhất BossGk truy cập đư
   assert.equal(h.findCalls('user', 'delete').length, 1);
   assert.deepEqual(kickedEvents, ['force-logout', 'disconnected']);
 });
+
+test('Gắn thẻ phân loại hội thoại: người ngoài bị chặn 403, thành viên gắn/gỡ và đồng bộ realtime', async () => {
+  h.setMock('conversationMember.findUnique', async ({ where }) =>
+    where.conversationId_userId.userId === 'U-MEMBER' ? member('C-TAG', 'U-MEMBER') : null
+  );
+  h.setMock('conversationMember.update', async ({ data }) => ({
+    conversationId: 'C-TAG',
+    userId: 'U-MEMBER',
+    ...data
+  }));
+
+  // Người ngoài phòng bị chặn 403
+  let ctx = h.mockHttp({
+    userId: 'U-OUTSIDER',
+    params: { conversationId: 'C-TAG' },
+    body: { tagId: 'customer' }
+  });
+  chat.setConversationCategoryTag(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 403);
+  assert.equal(h.findCalls('conversationMember', 'update').length, 0);
+
+  // Thành viên gắn thẻ hợp lệ
+  const syncedEvents = [];
+  const io = {
+    to: (room) => ({
+      emit: (ev, payload) => syncedEvents.push({ room, ev, payload })
+    })
+  };
+  ctx = h.mockHttp({
+    userId: 'U-MEMBER',
+    io,
+    params: { conversationId: 'C-TAG' },
+    body: { tagId: 'customer' }
+  });
+  chat.setConversationCategoryTag(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.equal(ctx.res.body.categoryTagId, 'customer');
+  assert.equal(syncedEvents.length, 1);
+  assert.equal(syncedEvents[0].room, 'user-U-MEMBER');
+  assert.equal(syncedEvents[0].ev, 'conversation-tag-sync');
+  assert.equal(syncedEvents[0].payload.categoryTagId, 'customer');
+});
+
+test('Quản lý thẻ phân loại cá nhân: lưu danh sách thẻ hợp lệ và dọn thẻ mồ côi', async () => {
+  h.setMock('user.update', async ({ data }) => ({ id: 'U1', ...data }));
+  h.setMock('conversationMember.updateMany', async () => ({ count: 1 }));
+
+  // Danh sách rỗng bị từ chối 400
+  let ctx = h.mockHttp({ userId: 'U1', body: { tags: [] } });
+  await auth.updateCategoryTags(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 400);
+
+  // Cập nhật danh sách thẻ tùy chỉnh hợp lệ
+  const customTags = [
+    { id: 'vip_client', name: '  Khách VIP  ', color: '#EF4444' },
+    { id: 'work', name: 'Công việc', color: '#f97316' }
+  ];
+  ctx = h.mockHttp({ userId: 'U1', body: { tags: customTags } });
+  await auth.updateCategoryTags(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.equal(ctx.res.body.categoryTags.length, 2);
+  assert.equal(ctx.res.body.categoryTags[0].name, 'Khách VIP');
+  assert.equal(ctx.res.body.categoryTags[0].color, '#ef4444');
+  assert.equal(h.findCalls('user', 'update').length, 1);
+  assert.equal(h.findCalls('conversationMember', 'updateMany').length, 1);
+});

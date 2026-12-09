@@ -26,6 +26,45 @@ const SYSTEM_USER_IDS = [
   '00000000-0000-0000-0000-000000000001'
 ];
 
+const DEFAULT_CATEGORY_TAGS = [
+  { id: 'customer', name: 'Khách hàng', color: '#ef4444' },
+  { id: 'family', name: 'Gia đình', color: '#ec4899' },
+  { id: 'work', name: 'Công việc', color: '#f97316' },
+  { id: 'friends', name: 'Bạn bè', color: '#eab308' },
+  { id: 'reply_later', name: 'Trả lời sau', color: '#22c55e' },
+  { id: 'colleague', name: 'Đồng nghiệp', color: '#3b82f6' }
+];
+
+function parseCategoryTags(rawJson) {
+  if (!rawJson || typeof rawJson !== 'string') return DEFAULT_CATEGORY_TAGS;
+  try {
+    const parsed = JSON.parse(rawJson);
+    if (!Array.isArray(parsed) || parsed.length === 0) return DEFAULT_CATEGORY_TAGS;
+    const seenIds = new Set();
+    const clean = [];
+    for (let i = 0; i < parsed.length && clean.length < 20; i++) {
+      const item = parsed[i];
+      if (!item || typeof item.name !== 'string' || !item.name.trim()) continue;
+      let id = String(item.id || `tag_${i + 1}`).trim().slice(0, 40);
+      if (!id || seenIds.has(id)) {
+        id = `tag_${Date.now()}_${i + 1}`;
+      }
+      seenIds.add(id);
+      const color = /^#[0-9a-fA-F]{6}$/.test(String(item.color || ''))
+        ? String(item.color).toLowerCase()
+        : '#3b82f6';
+      clean.push({
+        id,
+        name: item.name.trim().slice(0, 30),
+        color
+      });
+    }
+    return clean.length > 0 ? clean : DEFAULT_CATEGORY_TAGS;
+  } catch (e) {
+    return DEFAULT_CATEGORY_TAGS;
+  }
+}
+
 // Đăng ký người dùng mới
 async function register(req, res) {
   try {
@@ -84,7 +123,8 @@ async function register(req, res) {
         displayName: user.displayName,
         phone: user.phone,
         avatarUrl: user.avatarUrl,
-        status: user.status
+        status: user.status,
+        categoryTags: parseCategoryTags(user.categoryTags)
       }
     });
   } catch (error) {
@@ -128,7 +168,8 @@ async function login(req, res) {
         displayName: updatedUser.displayName,
         phone: updatedUser.phone,
         avatarUrl: updatedUser.avatarUrl,
-        status: updatedUser.status
+        status: updatedUser.status,
+        categoryTags: parseCategoryTags(updatedUser.categoryTags)
       }
     });
   } catch (error) {
@@ -194,7 +235,8 @@ async function getCurrentUser(req, res) {
         displayName: true,
         avatarUrl: true,
         phone: true,
-        status: true
+        status: true,
+        categoryTags: true
       }
     });
 
@@ -205,7 +247,10 @@ async function getCurrentUser(req, res) {
     res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
     res.setHeader('Pragma', 'no-cache');
     res.setHeader('Expires', '0');
-    res.json(user);
+    res.json({
+      ...user,
+      categoryTags: parseCategoryTags(user.categoryTags)
+    });
   } catch (error) {
     console.error('Lỗi lấy thông tin cá nhân:', error);
     res.status(500).json({ error: 'Lỗi máy chủ' });
@@ -283,11 +328,13 @@ async function updateProfile(req, res) {
         avatarUrl: true,
         phone: true,
         status: true,
+        categoryTags: true,
         tokenVersion: true
       }
     });
 
-    const { tokenVersion: newTokenVersion, ...safeUser } = updatedUser;
+    const { tokenVersion: newTokenVersion, categoryTags: rawProfileTags, ...safeUser } = updatedUser;
+    safeUser.categoryTags = parseCategoryTags(rawProfileTags);
     const responseBody = {
       message: passwordChanged
         ? 'Đổi mật khẩu thành công. Các thiết bị khác đã được đăng xuất.'
@@ -516,11 +563,13 @@ async function resetPasswordWithOtp(req, res) {
         avatarUrl: true,
         phone: true,
         status: true,
+        categoryTags: true,
         tokenVersion: true
       }
     });
 
-    const { tokenVersion: newTokenVersion, ...safeUser } = updatedUser;
+    const { tokenVersion: newTokenVersion, categoryTags: rawResetTags, ...safeUser } = updatedUser;
+    safeUser.categoryTags = parseCategoryTags(rawResetTags);
     setCachedTokenVersion(user.id, newTokenVersion);
 
     // Tắt nhận thông báo chat trên các phiên cũ cho tới khi thiết bị đó đăng nhập lại bằng mật khẩu mới
@@ -750,14 +799,83 @@ async function adminDeleteUser(req, res) {
   }
 }
 
+// Cập nhật danh sách thẻ phân loại hội thoại của người dùng (thêm, sửa tên, đổi màu, xóa thẻ)
+async function updateCategoryTags(req, res) {
+  try {
+    const rawTags = req.body?.tags;
+    if (!Array.isArray(rawTags) || rawTags.length === 0) {
+      return res.status(400).json({ error: 'Danh sách thẻ phân loại phải có ít nhất 1 thẻ' });
+    }
+    if (rawTags.length > 20) {
+      return res.status(400).json({ error: 'Tối đa 20 thẻ phân loại cho mỗi tài khoản' });
+    }
+
+    const seenIds = new Set();
+    const sanitized = [];
+    for (let i = 0; i < rawTags.length; i++) {
+      const item = rawTags[i];
+      const name = typeof item?.name === 'string' ? item.name.trim() : '';
+      if (!name) {
+        return res.status(400).json({ error: 'Tên thẻ phân loại không được để trống' });
+      }
+      if (name.length > 30) {
+        return res.status(400).json({ error: 'Tên thẻ phân loại tối đa 30 ký tự' });
+      }
+      let id = typeof item?.id === 'string' ? item.id.trim().replace(/[^a-zA-Z0-9_-]/g, '').slice(0, 40) : '';
+      if (!id || seenIds.has(id)) {
+        id = `tag_${Date.now()}_${i + 1}`;
+      }
+      seenIds.add(id);
+      const color = /^#[0-9a-fA-F]{6}$/.test(String(item?.color || ''))
+        ? String(item.color).toLowerCase()
+        : '#3b82f6';
+      sanitized.push({ id, name, color });
+    }
+
+    await prisma.user.update({
+      where: { id: req.userId },
+      data: { categoryTags: JSON.stringify(sanitized) }
+    });
+
+    const validIds = sanitized.map((t) => t.id);
+    await prisma.conversationMember
+      .updateMany({
+        where: {
+          userId: req.userId,
+          categoryTagId: { not: null, notIn: validIds }
+        },
+        data: { categoryTagId: null }
+      })
+      .catch(() => {});
+
+    const io = req.app.get('io');
+    if (io) {
+      io.to(`user-${req.userId}`).emit('user-category-tags-sync', {
+        categoryTags: sanitized
+      });
+    }
+
+    return res.json({
+      message: 'Đã cập nhật danh sách thẻ phân loại',
+      categoryTags: sanitized
+    });
+  } catch (error) {
+    console.error('Lỗi cập nhật thẻ phân loại:', error);
+    return res.status(500).json({ error: 'Lỗi máy chủ khi lưu thẻ phân loại' });
+  }
+}
+
 module.exports = {
   SUPER_ADMIN_USERNAME,
+  DEFAULT_CATEGORY_TAGS,
+  parseCategoryTags,
   isSuperAdminAccount,
   register,
   login,
   searchUsers,
   getCurrentUser,
   updateProfile,
+  updateCategoryTags,
   requestPasswordResetOtp,
   resetPasswordWithOtp,
   adminListUsers,
