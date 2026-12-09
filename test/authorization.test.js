@@ -446,3 +446,73 @@ test('Xóa vĩnh viễn hội thoại 2 phía: 1-1 xóa sạch cho cả 2 ngư�
   assert.equal(ctx.res.statusCode, 200);
   assert.equal(h.findCalls('conversation', 'delete').length, 1);
 });
+
+test('Quản trị tài khoản (Admin): chỉ duy nhất BossGk truy cập được, chặn giả mạo chữ thường và xóa sạch tài khoản lạ', async () => {
+  // 1. Tài khoản nhân viên thường hoặc giả chữ thường 'bossgk' đều bị chặn 403
+  h.setMock('user.findUnique', async ({ where }) => {
+    if (where.id === 'U-FAKE') return { id: 'U-FAKE', username: 'bossgk' };
+    return { id: where.id, username: 'nhanvien1' };
+  });
+
+  let ctx = h.mockHttp({ userId: 'U-NORMAL' });
+  await auth.adminListUsers(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 403);
+
+  ctx = h.mockHttp({ userId: 'U-FAKE', params: { targetUserId: 'U-STRANGER' } });
+  await auth.adminDeleteUser(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 403);
+  assert.equal(h.findCalls('user', 'delete').length, 0);
+
+  // 2. BossGk xem được danh sách, không thể tự xóa chính mình (400), và xóa được tài khoản lạ + thu hồi socket tức thì
+  h.resetMocks();
+  h.setMock('user.findUnique', async ({ where }) => {
+    if (where.id === 'ID-BOSS') return { id: 'ID-BOSS', username: 'BossGk' };
+    if (where.id === 'ID-STRANGER') {
+      return { id: 'ID-STRANGER', username: 'nguoi_la', displayName: 'Người Lạ', avatarUrl: null };
+    }
+    return null;
+  });
+  h.setMock('user.findMany', async () => [
+    { id: 'ID-BOSS', username: 'BossGk', displayName: 'Boss Giao' },
+    { id: 'ID-STRANGER', username: 'nguoi_la', displayName: 'Người Lạ' }
+  ]);
+
+  ctx = h.mockHttp({ userId: 'ID-BOSS' });
+  await auth.adminListUsers(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.equal(ctx.res.body.total, 2);
+
+  // Chặn tự xóa chính BossGk
+  ctx = h.mockHttp({ userId: 'ID-BOSS', params: { targetUserId: 'ID-BOSS' } });
+  await auth.adminDeleteUser(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 400);
+  assert.equal(h.findCalls('user', 'delete').length, 0);
+
+  // Xóa tài khoản lạ thành công: ngắt socket của người lạ + dọn phòng 1-1
+  const kickedEvents = [];
+  const fakeStrangerSocket = {
+    id: 'stranger-sock',
+    emit: (ev) => kickedEvents.push(ev),
+    disconnect: () => kickedEvents.push('disconnected')
+  };
+  const io = {
+    in: () => ({ fetchSockets: async () => [fakeStrangerSocket] }),
+    emit: () => {},
+    to: () => ({ emit: () => {} })
+  };
+  h.setMock('conversation.findMany', async () => [
+    { id: 'DM-STRANGER', isGroup: false, members: [{ userId: 'ID-STRANGER' }, { userId: 'ID-BOSS' }] }
+  ]);
+
+  ctx = h.mockHttp({ userId: 'ID-BOSS', io, params: { targetUserId: 'ID-STRANGER' } });
+  await auth.adminDeleteUser(ctx.req, ctx.res);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.equal(h.findCalls('conversation', 'deleteMany').length, 1);
+  assert.equal(h.findCalls('user', 'delete').length, 1);
+  assert.deepEqual(kickedEvents, ['force-logout', 'disconnected']);
+});

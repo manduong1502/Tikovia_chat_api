@@ -1,7 +1,11 @@
 const bcrypt = require('bcryptjs');
 const prisma = require('../db');
 const { deleteLocalFile, isValidAvatarUrl } = require('../utils/storage');
-const { signUserToken, setCachedTokenVersion } = require('../utils/session');
+const {
+  signUserToken,
+  setCachedTokenVersion,
+  invalidateCachedUserSession
+} = require('../utils/session');
 const { sendNotificationHelper } = require('./pushController');
 const {
   getOtpCooldownRemainingSec,
@@ -11,6 +15,11 @@ const {
 } = require('../utils/passwordResetStore');
 
 const MIN_PASSWORD_LENGTH = 8;
+const SUPER_ADMIN_USERNAME = 'BossGk';
+
+function isSuperAdminAccount(user) {
+  return Boolean(user && typeof user.username === 'string' && user.username === SUPER_ADMIN_USERNAME);
+}
 
 const SYSTEM_USER_IDS = [
   '00000000-0000-0000-0000-000000000000',
@@ -43,7 +52,11 @@ async function register(req, res) {
       return res.status(400).json({ error: 'Đường dẫn ảnh đại diện không hợp lệ' });
     }
 
-    const existingUser = await prisma.user.findUnique({ where: { username } });
+    const existingUser = await prisma.user.findFirst({
+      where: {
+        username: { equals: username, mode: 'insensitive' }
+      }
+    });
     if (existingUser) {
       return res.status(400).json({ error: 'Tên đăng nhập đã tồn tại' });
     }
@@ -543,12 +556,210 @@ async function resetPasswordWithOtp(req, res) {
   }
 }
 
+// === QUẢN TRỊ HỆ THỐNG (CHỈ DÀNH ĐỘC QUYỀN CHO TÀI KHOẢN BossGk) ===
+async function verifySuperAdminRequest(req, res) {
+  const currentUser = await prisma.user.findUnique({
+    where: { id: req.userId },
+    select: { id: true, username: true }
+  });
+  if (!isSuperAdminAccount(currentUser)) {
+    res.status(403).json({ error: 'Chỉ tài khoản Quản trị viên cấp cao mới có quyền truy cập chức năng này' });
+    return null;
+  }
+  return currentUser;
+}
+
+// Lấy danh sách toàn bộ tài khoản người dùng hiện có trong hệ thống (trừ tài khoản bot hệ thống ảo)
+async function adminListUsers(req, res) {
+  try {
+    const adminUser = await verifySuperAdminRequest(req, res);
+    if (!adminUser) return;
+
+    const users = await prisma.user.findMany({
+      where: {
+        id: { notIn: SYSTEM_USER_IDS }
+      },
+      select: {
+        id: true,
+        username: true,
+        displayName: true,
+        phone: true,
+        avatarUrl: true,
+        status: true,
+        lastSeen: true,
+        createdAt: true
+      },
+      orderBy: [{ createdAt: 'desc' }]
+    });
+
+    res.setHeader('Cache-Control', 'no-store, no-cache, must-revalidate, proxy-revalidate');
+    return res.json({
+      total: users.length,
+      users
+    });
+  } catch (error) {
+    console.error('Lỗi tải danh sách quản trị tài khoản:', error);
+    return res.status(500).json({ error: 'Lỗi máy chủ khi tải danh sách tài khoản' });
+  }
+}
+
+// Xóa vĩnh viễn một tài khoản khỏi hệ thống (ngắt kết nối tức thì, dọn hội thoại 1-1 và chuyển Trưởng nhóm nếu cần)
+async function adminDeleteUser(req, res) {
+  try {
+    const adminUser = await verifySuperAdminRequest(req, res);
+    if (!adminUser) return;
+
+    const { targetUserId } = req.params;
+    if (!targetUserId || SYSTEM_USER_IDS.includes(targetUserId)) {
+      return res.status(400).json({ error: 'Không thể xóa tài khoản hệ thống mặc định' });
+    }
+    if (targetUserId === adminUser.id) {
+      return res.status(400).json({ error: 'Không thể tự xóa tài khoản Quản trị viên của chính bạn' });
+    }
+
+    const targetUser = await prisma.user.findUnique({
+      where: { id: targetUserId },
+      select: {
+        id: true,
+        username: true,
+        displayName: true,
+        avatarUrl: true
+      }
+    });
+
+    if (!targetUser) {
+      return res.status(404).json({ error: 'Tài khoản không tồn tại hoặc đã bị xóa' });
+    }
+    if (isSuperAdminAccount(targetUser)) {
+      return res.status(400).json({ error: 'Không thể xóa tài khoản Quản trị viên BossGk' });
+    }
+
+    // Kiểm tra các cuộc hội thoại có mặt tài khoản sắp bị xóa để dọn sạch phòng 1-1 và bảo toàn nhóm chung
+    const userConversations = await prisma.conversation.findMany({
+      where: {
+        members: { some: { userId: targetUserId } }
+      },
+      include: {
+        members: true
+      }
+    });
+
+    const directConvIdsToDelete = [];
+    const affectedPeerMap = new Map(); // convId -> [peerUserId]
+    const updatedGroupIds = [];
+    const groupPeerMap = new Map();
+
+    for (const conv of userConversations) {
+      const otherMembers = (conv.members || [])
+        .filter((m) => m.userId !== targetUserId)
+        .sort((a, b) => new Date(a.joinedAt || 0) - new Date(b.joinedAt || 0));
+
+      if (!conv.isGroup || otherMembers.length === 0) {
+        directConvIdsToDelete.push(conv.id);
+        affectedPeerMap.set(
+          conv.id,
+          otherMembers.map((m) => m.userId)
+        );
+      } else {
+        updatedGroupIds.push(conv.id);
+        groupPeerMap.set(
+          conv.id,
+          otherMembers.map((m) => m.userId)
+        );
+        if (conv.createdById === targetUserId) {
+          const nextLeaderId = otherMembers[0].userId;
+          await prisma.conversation.update({
+            where: { id: conv.id },
+            data: { createdById: nextLeaderId }
+          });
+          await prisma.conversationMember
+            .update({
+              where: {
+                conversationId_userId: {
+                  conversationId: conv.id,
+                  userId: nextLeaderId
+                }
+              },
+              data: { role: 'creator' }
+            })
+            .catch(() => {});
+        }
+      }
+    }
+
+    if (directConvIdsToDelete.length > 0) {
+      await prisma.conversation.deleteMany({
+        where: { id: { in: directConvIdsToDelete } }
+      });
+    }
+
+    await prisma.user.delete({
+      where: { id: targetUserId }
+    });
+
+    // Thu hồi ngay bộ nhớ đệm JWT 30s để mọi request tiếp theo của tài khoản bị xóa bị chặn lập tức
+    invalidateCachedUserSession(targetUserId);
+    await clearPasswordResetOtp(targetUserId).catch(() => {});
+
+    // Xóa ảnh đại diện cục bộ trên SSD nếu không có tài khoản nào khác dùng chung
+    if (targetUser.avatarUrl && targetUser.avatarUrl.startsWith('/api/uploads/avatars/')) {
+      prisma.user
+        .count({ where: { avatarUrl: targetUser.avatarUrl } })
+        .then((cnt) => {
+          if (cnt === 0) {
+            deleteLocalFile(targetUser.avatarUrl, 'avatars').catch(() => {});
+          }
+        })
+        .catch(() => {});
+    }
+
+    // Ngắt kết nối Socket tức thì của tài khoản bị xóa & cập nhật danh sách chat realtime cho đồng nghiệp
+    const io = req.app.get('io');
+    if (io) {
+      try {
+        const targetSockets = await io.in(`user-${targetUserId}`).fetchSockets();
+        targetSockets.forEach((s) => {
+          s.emit('force-logout', { reason: 'account-deleted' });
+          s.disconnect(true);
+        });
+      } catch (e) {}
+
+      io.emit('user-status-changed', { userId: targetUserId, status: 'offline' });
+
+      for (const [convId, peerIds] of affectedPeerMap.entries()) {
+        peerIds.forEach((peerId) => {
+          io.to(`user-${peerId}`).emit('conversation-removed', { conversationId: convId });
+        });
+      }
+      for (const [convId, peerIds] of groupPeerMap.entries()) {
+        peerIds.forEach((peerId) => {
+          io.to(`user-${peerId}`).emit('conversation-updated', { conversationId: convId });
+        });
+      }
+    }
+
+    return res.json({
+      deleted: true,
+      deletedUserId: targetUserId,
+      username: targetUser.username,
+      message: `Đã xóa vĩnh viễn tài khoản @${targetUser.username}`
+    });
+  } catch (error) {
+    console.error('Lỗi xóa tài khoản từ Admin:', error);
+    return res.status(500).json({ error: 'Lỗi máy chủ khi xóa tài khoản' });
+  }
+}
+
 module.exports = {
+  SUPER_ADMIN_USERNAME,
+  isSuperAdminAccount,
   register,
   login,
   searchUsers,
   getCurrentUser,
   updateProfile,
   requestPasswordResetOtp,
-  resetPasswordWithOtp
+  resetPasswordWithOtp,
+  adminListUsers,
+  adminDeleteUser
 };

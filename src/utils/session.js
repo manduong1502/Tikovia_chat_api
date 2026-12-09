@@ -65,9 +65,14 @@ function setCachedTokenVersion(userId, version) {
   cache.set(userId, { version, expiresAt: Date.now() + CACHE_TTL_MS });
 }
 
+function invalidateCachedUserSession(userId) {
+  cache.delete(userId);
+}
+
 module.exports = {
   signUserToken,
   verifyUserToken,
   getCurrentTokenVersion,
-  setCachedTokenVersion
+  setCachedTokenVersion,
+  invalidateCachedUserSession
 };
