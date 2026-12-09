@@ -1113,6 +1113,97 @@ const deleteConversationForMe = asyncHandler(async (req, res) => {
   });
 });
 
+// Xóa vĩnh viễn cuộc hội thoại cho TẤT CẢ các phía (1-1: bất kỳ thành viên nào trong 2 người; Nhóm: chỉ Trưởng nhóm)
+const deleteConversationForEveryone = asyncHandler(async (req, res) => {
+  const { conversationId } = req.params;
+  const currentUserId = req.userId;
+
+  const conversation = await prisma.conversation.findUnique({
+    where: { id: conversationId },
+    include: {
+      members: true
+    }
+  });
+
+  if (!conversation) {
+    return res.status(404).json({ error: 'Không tìm thấy cuộc hội thoại' });
+  }
+
+  const currentMember = conversation.members.find((m) => m.userId === currentUserId);
+  if (!currentMember) {
+    return res.status(403).json({ error: 'Bạn không phải thành viên cuộc hội thoại này' });
+  }
+
+  if (conversation.isGroup) {
+    const isCreator =
+      conversation.createdById === currentUserId || currentMember.role === 'creator';
+    if (!isCreator) {
+      return res.status(403).json({
+        error: 'Trong nhóm chat, chỉ Trưởng nhóm mới có quyền xóa toàn bộ nhóm cho tất cả thành viên'
+      });
+    }
+  }
+
+  // Ghi nhận các tệp đính kèm cục bộ trong phòng này để dọn ổ cứng SSD sau khi xóa bản ghi CSDL
+  const localMediaMsgs = await prisma.message.findMany({
+    where: {
+      conversationId,
+      type: { in: ['image', 'file', 'voice'] },
+      content: { startsWith: '/api/uploads/' }
+    },
+    select: { content: true }
+  });
+
+  const memberUserIds = conversation.members.map((m) => m.userId);
+  const oldGroupAvatar =
+    conversation.isGroup &&
+    typeof conversation.avatarUrl === 'string' &&
+    conversation.avatarUrl.startsWith('/api/uploads/avatars/')
+      ? conversation.avatarUrl
+      : null;
+
+  await prisma.conversation.delete({
+    where: { id: conversationId }
+  });
+
+  // Dọn tệp trên SSD nếu không còn bất kỳ tin nhắn chuyển tiếp nào ở phòng khác tham chiếu tới
+  const uniqueMediaUrls = Array.from(
+    new Set(localMediaMsgs.map((m) => m.content).filter(Boolean))
+  );
+  uniqueMediaUrls.forEach((fileUrl) => {
+    prisma.message
+      .count({ where: { content: fileUrl } })
+      .then((refCount) => {
+        if (refCount === 0) {
+          deleteLocalFile(fileUrl).catch(() => {});
+        }
+      })
+      .catch(() => {});
+  });
+  if (oldGroupAvatar) {
+    deleteLocalFile(oldGroupAvatar, 'avatars').catch(() => {});
+  }
+
+  const io = req.app.get('io');
+  if (io) {
+    memberUserIds.forEach((mId) => {
+      try {
+        io.in(`user-${mId}`).socketsLeave(conversationId);
+      } catch (e) {}
+      io.to(`user-${mId}`).emit('conversation-removed', {
+        conversationId,
+        deletedBy: currentUserId
+      });
+    });
+  }
+
+  return res.json({
+    deleted: true,
+    scope: 'everyone',
+    conversationId
+  });
+});
+
 // Thêm thành viên vào nhóm (Hỗ trợ cả memberIds và userIds từ client)
 const addGroupMembers = asyncHandler(async (req, res) => {
   const { conversationId } = req.params;
@@ -1509,6 +1600,7 @@ module.exports = {
   toggleMuteConversation,
   togglePinConversation,
   deleteConversationForMe,
+  deleteConversationForEveryone,
   setNickname,
   togglePinMessage,
   getPinnedMessages,

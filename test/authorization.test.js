@@ -397,3 +397,52 @@ test('Xóa nhiều tin nhắn ở phía tôi: chặn IDOR sang phòng khác (403
   assert.deepEqual(okCtx.res.body.deletedIds, ['M1', 'M2']);
   assert.equal(h.findCalls('messageDeletion', 'createMany').length, 1);
 });
+
+test('Xóa vĩnh viễn hội thoại 2 phía: 1-1 xóa sạch cho cả 2 người; nhóm chỉ Trưởng nhóm mới được giải tán', async () => {
+  // 1. Người ngoài bị chặn 403
+  h.setMock('conversation.findUnique', async () => ({
+    id: 'DM-1',
+    isGroup: false,
+    members: [{ userId: 'U1', role: 'creator' }, { userId: 'U2', role: 'member' }]
+  }));
+  let ctx = h.mockHttp({ userId: 'STRANGER', params: { conversationId: 'DM-1' } });
+  chat.deleteConversationForEveryone(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 403);
+  assert.equal(h.findCalls('conversation', 'delete').length, 0);
+
+  // 2. Trong chat 1-1: người thứ 2 (U2) xóa được toàn bộ cuộc hội thoại cho cả 2 phía và báo realtime cho cả U1 + U2
+  const notifiedUsers = [];
+  const io = {
+    in: () => ({ socketsLeave: () => {} }),
+    to: (room) => ({ emit: (ev) => { if (ev === 'conversation-removed') notifiedUsers.push(room); } })
+  };
+  h.setMock('message.findMany', async () => []);
+  ctx = h.mockHttp({ userId: 'U2', io, params: { conversationId: 'DM-1' } });
+  chat.deleteConversationForEveryone(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.equal(h.findCalls('conversation', 'delete').length, 1);
+  assert.deepEqual(notifiedUsers.sort(), ['user-U1', 'user-U2']);
+
+  // 3. Trong nhóm chat: thành viên thường bị chặn 403, Trưởng nhóm xóa được
+  h.resetMocks();
+  h.setMock('conversation.findUnique', async () => ({
+    id: 'GRP-1',
+    isGroup: true,
+    createdById: 'LEADER',
+    members: [{ userId: 'LEADER', role: 'creator' }, { userId: 'MEMBER', role: 'member' }]
+  }));
+  ctx = h.mockHttp({ userId: 'MEMBER', params: { conversationId: 'GRP-1' } });
+  chat.deleteConversationForEveryone(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 403);
+  assert.equal(h.findCalls('conversation', 'delete').length, 0);
+
+  h.setMock('message.findMany', async () => []);
+  ctx = h.mockHttp({ userId: 'LEADER', params: { conversationId: 'GRP-1' } });
+  chat.deleteConversationForEveryone(ctx.req, ctx.res, ctx.next);
+  await ctx.done;
+  assert.equal(ctx.res.statusCode, 200);
+  assert.equal(h.findCalls('conversation', 'delete').length, 1);
+});

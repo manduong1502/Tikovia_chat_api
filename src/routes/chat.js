@@ -19,6 +19,7 @@ router.post('/conversations/:conversationId/read', chatController.markConversati
 router.put('/conversations/:conversationId/mute', chatController.toggleMuteConversation);
 router.put('/conversations/:conversationId/pin', chatController.togglePinConversation);
 router.delete('/conversations/:conversationId/for-me', chatController.deleteConversationForMe);
+router.delete('/conversations/:conversationId', chatController.deleteConversationForEveryone);
 router.post('/conversations/:conversationId/nickname', chatController.setNickname);
 router.put('/messages/:messageId/pin', chatController.togglePinMessage);
 router.post('/messages/bulk-delete-for-me', chatController.bulkDeleteMessagesForMe);
